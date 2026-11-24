@@ -105,20 +105,38 @@ def analyze_with_groq(raw_data: str) -> str:
     if not raw_data.strip():
         return "NO_SIGNALS"
 
-    # Обрізаємо занадто довгий текст про всяк випадок, щоб вкластися в ліміт токенів за хвилину
-    trimmed_data = raw_data[:24000]
+    trimmed_data = raw_data[:18000]
 
     client = OpenAI(
         api_key=GROQ_API_KEY,
         base_url="https://api.groq.com/openai/v1",
     )
 
-    models_to_try = [
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-    ]
+    # Спробуємо дізнатися актуальні доступні моделі в Groq
+    models_to_try = []
+    try:
+        available = client.models.list()
+        ids = [m.id for m in available.data if getattr(m, "id", None)]
+        print("Моделі в Groq:", ids[:15])
+        for preferred in [
+            "llama-3.3-70b-versatile",
+            "llama-3.1-8b-instant",
+            "qwen/qwen3-32b",
+            "openai/gpt-oss-120b",
+        ]:
+            if preferred in ids:
+                models_to_try.append(preferred)
+        for mid in ids:
+            if mid not in models_to_try and ("llama" in mid or "qwen" in mid or "gpt" in mid):
+                models_to_try.append(mid)
+    except Exception as e:
+        print(f"Не вдалося отримати список моделей Groq: {e}")
 
-    for model_name in models_to_try:
+    if not models_to_try:
+        models_to_try = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
+
+    last_error = None
+    for model_name in models_to_try[:4]:
         try:
             print(f"Аналізуємо через Groq ({model_name})...")
             resp = client.chat.completions.create(
@@ -135,9 +153,10 @@ def analyze_with_groq(raw_data: str) -> str:
             return (resp.choices[0].message.content or "").strip()
         except Exception as e:
             print(f"Помилка на моделі {model_name}: {e}")
-            time.sleep(3)
+            last_error = e
+            time.sleep(2)
 
-    raise RuntimeError("Не вдалося отримати відповідь від Groq.")
+    raise RuntimeError(f"Groq не відповів. Остання помилка: {last_error}")
 
 
 def send_telegram_message(text: str):
