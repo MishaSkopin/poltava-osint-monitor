@@ -1,25 +1,22 @@
 import os
+import time
 import asyncio
 from datetime import datetime, timedelta, timezone
 import requests
 from telethon import TelegramClient
 from telethon.sessions import StringSession
 from telethon.errors import MsgIdInvalidError
-from google import genai
-from google.genai import types
-import time
+from openai import OpenAI
 
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STRING = os.environ["TG_SESSION_STRING"]
-GEMINI_API_KEY = os.environ["GEMINI_API_KEY"]
+GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 TARGET_CHAT_ID = os.environ["TARGET_CHAT_ID"]
 
-# Сюди вписуй канали або відкриті чати для моніторингу (обов'язково в лапках і через кому)
 CHANNELS = [
     "@ssternenko",
-    # приклад: "@інший_канал_полтави",
 ]
 
 HOURS_BACK = 3
@@ -104,46 +101,43 @@ async def collect_telegram_data() -> str:
     return "\n".join(collected_blocks)
 
 
-def analyze_with_gemini(raw_data: str) -> str:
+def analyze_with_groq(raw_data: str) -> str:
     if not raw_data.strip():
         return "NO_SIGNALS"
 
-    client = genai.Client(api_key=GEMINI_API_KEY)
+    # Обрізаємо занадто довгий текст про всяк випадок, щоб вкластися в ліміт токенів за хвилину
+    trimmed_data = raw_data[:24000]
+
+    client = OpenAI(
+        api_key=GROQ_API_KEY,
+        base_url="https://api.groq.com/openai/v1",
+    )
+
     models_to_try = [
-        "gemini-3.8-flash",
-        "gemini-3.8-flash-lite",
-        "gemini-2.5-flash-lite",
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
     ]
 
     for model_name in models_to_try:
-        for attempt in range(1, 3):
-            try:
-                print(f"Пробуємо модель {model_name} (спроба {attempt})...")
-                response = client.models.generate_content(
-                    model=model_name,
-                    contents=f"Ось зібрані пости та коментарі за останні {HOURS_BACK} год. Проаналізуй їх:\n\n{raw_data}",
-                    config=types.GenerateContentConfig(
-                        system_instruction=SYSTEM_PROMPT,
-                        temperature=0.2,
-                    ),
-                )
-                return response.text.strip()
-            except Exception as e:
-                err_str = str(e)
-                is_retryable = (
-                    "503" in err_str
-                    or "UNAVAILABLE" in err_str
-                    or "429" in err_str
-                    or "404" in err_str
-                    or "NOT_FOUND" in err_str
-                )
-                print(f"Модель {model_name} не відповіла ({err_str[:120]}...)")
-                if is_retryable:
-                    time.sleep(5)
-                    continue
-                raise
+        try:
+            print(f"Аналізуємо через Groq ({model_name})...")
+            resp = client.chat.completions.create(
+                model=model_name,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": f"Ось зібрані пости та коментарі за останні {HOURS_BACK} год. Проаналізуй їх:\n\n{trimmed_data}",
+                    },
+                ],
+                temperature=0.2,
+            )
+            return (resp.choices[0].message.content or "").strip()
+        except Exception as e:
+            print(f"Помилка на моделі {model_name}: {e}")
+            time.sleep(3)
 
-    raise RuntimeError("Усі моделі тимчасово недоступні (503/429/404). Спробуй запуск через кілька хвилин.")
+    raise RuntimeError("Не вдалося отримати відповідь від Groq.")
 
 
 def send_telegram_message(text: str):
@@ -168,8 +162,8 @@ async def main():
         print("Нових постів не знайдено.")
         return
 
-    print("2. Аналіз через Gemini...")
-    report = analyze_with_gemini(raw_data)
+    print("2. Аналіз через Groq...")
+    report = analyze_with_groq(raw_data)
 
     if report == "NO_SIGNALS" or "NO_SIGNALS" in report:
         print("Критичних негативних сигналів не виявлено. Повідомлення не надсилається.")
