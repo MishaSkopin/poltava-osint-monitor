@@ -7,6 +7,7 @@ from telethon.sessions import StringSession
 from telethon.errors import MsgIdInvalidError
 from google import genai
 from google.genai import types
+import time
 
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
@@ -108,15 +109,29 @@ def analyze_with_gemini(raw_data: str) -> str:
         return "NO_SIGNALS"
 
     client = genai.Client(api_key=GEMINI_API_KEY)
-    response = client.models.generate_content(
-        model="gemini-3.8-flash",
-        contents=f"Ось зібрані пости та коментарі за останні {HOURS_BACK} год. Проаналізуй їх:\n\n{raw_data}",
-        config=types.GenerateContentConfig(
-            system_instruction=SYSTEM_PROMPT,
-            temperature=0.2,
-        ),
-    )
-    return response.text.strip()
+    max_retries = 3
+    wait_seconds = 10
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            response = client.models.generate_content(
+                model="gemini-3.8-flash",
+                contents=f"Ось зібрані пости та коментарі за останні {HOURS_BACK} год. Проаналізуй їх:\n\n{raw_data}",
+                config=types.GenerateContentConfig(
+                    system_instruction=SYSTEM_PROMPT,
+                    temperature=0.2,
+                ),
+            )
+            return response.text.strip()
+        except Exception as e:
+            err_str = str(e)
+            is_retryable = "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str
+            if is_retryable and attempt < max_retries:
+                print(f"Модель тимчасово перевантажена (спроба {attempt}/{max_retries}). Чекаємо {wait_seconds} сек...")
+                time.sleep(wait_seconds)
+                wait_seconds *= 2
+            else:
+                raise
 
 
 def send_telegram_message(text: str):
