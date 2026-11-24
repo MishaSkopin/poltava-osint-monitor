@@ -15,7 +15,7 @@ GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
 TARGET_CHAT_ID = os.environ["TARGET_CHAT_ID"]
 
-    CHANNELS = [
+CHANNELS = [
     "@truexapoltava",
     "@poltava_to",
 ]
