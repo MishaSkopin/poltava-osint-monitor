@@ -109,29 +109,41 @@ def analyze_with_gemini(raw_data: str) -> str:
         return "NO_SIGNALS"
 
     client = genai.Client(api_key=GEMINI_API_KEY)
-    max_retries = 3
-    wait_seconds = 10
+    models_to_try = [
+        "gemini-3.8-flash",
+        "gemini-3.8-flash-lite",
+        "gemini-2.5-flash-lite",
+    ]
 
-    for attempt in range(1, max_retries + 1):
-        try:
-            response = client.models.generate_content(
-                model="gemini-3.8-flash",
-                contents=f"Ось зібрані пости та коментарі за останні {HOURS_BACK} год. Проаналізуй їх:\n\n{raw_data}",
-                config=types.GenerateContentConfig(
-                    system_instruction=SYSTEM_PROMPT,
-                    temperature=0.2,
-                ),
-            )
-            return response.text.strip()
-        except Exception as e:
-            err_str = str(e)
-            is_retryable = "503" in err_str or "UNAVAILABLE" in err_str or "429" in err_str
-            if is_retryable and attempt < max_retries:
-                print(f"Модель тимчасово перевантажена (спроба {attempt}/{max_retries}). Чекаємо {wait_seconds} сек...")
-                time.sleep(wait_seconds)
-                wait_seconds *= 2
-            else:
+    for model_name in models_to_try:
+        for attempt in range(1, 3):
+            try:
+                print(f"Пробуємо модель {model_name} (спроба {attempt})...")
+                response = client.models.generate_content(
+                    model=model_name,
+                    contents=f"Ось зібрані пости та коментарі за останні {HOURS_BACK} год. Проаналізуй їх:\n\n{raw_data}",
+                    config=types.GenerateContentConfig(
+                        system_instruction=SYSTEM_PROMPT,
+                        temperature=0.2,
+                    ),
+                )
+                return response.text.strip()
+            except Exception as e:
+                err_str = str(e)
+                is_retryable = (
+                    "503" in err_str
+                    or "UNAVAILABLE" in err_str
+                    or "429" in err_str
+                    or "404" in err_str
+                    or "NOT_FOUND" in err_str
+                )
+                print(f"Модель {model_name} не відповіла ({err_str[:120]}...)")
+                if is_retryable:
+                    time.sleep(5)
+                    continue
                 raise
+
+    raise RuntimeError("Усі моделі тимчасово недоступні (503/429/404). Спробуй запуск через кілька хвилин.")
 
 
 def send_telegram_message(text: str):
