@@ -134,7 +134,7 @@ def analyze_with_groq(raw_text: str) -> str:
     trimmed_data = raw_text[:18000]
 
     response = client.chat.completions.create(
-        model="llama-3.3-70b-versatile",
+        model="openai/gpt-oss-120b",
         messages=[
             {"role": "system", "content": SYSTEM_PROMPT},
             {"role": "user", "content": f"Проаналізуй ці дані з Telegram-каналів Полтавщини:\n\n{trimmed_data}"},
