@@ -131,7 +131,8 @@ async def collect_data(seen_set: set[str]) -> tuple[str, list[str]]:
 
 def analyze_with_groq(raw_text: str) -> str:
     client = Groq(api_key=GROQ_API_KEY)
-    trimmed_data = raw_text[:18000]
+    # Для кирилиці ~8000 символів + системний промпт зазвичай дають ~5500-6500 токенів (ліміт TPM = 8000)
+    trimmed_data = raw_text[:8000]
 
     response = client.chat.completions.create(
         model="openai/gpt-oss-120b",
@@ -140,7 +141,7 @@ def analyze_with_groq(raw_text: str) -> str:
             {"role": "user", "content": f"Проаналізуй ці дані з Telegram-каналів Полтавщини:\n\n{trimmed_data}"},
         ],
         temperature=0.2,
-        max_tokens=2048,
+        max_tokens=1500,
     )
     return response.choices[0].message.content.strip()
 
