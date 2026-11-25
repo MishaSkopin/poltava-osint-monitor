@@ -2,12 +2,16 @@ name: Poltava OSINT Monitor
 
 on:
   schedule:
-    - cron: '0 */3 * * *'
+    - cron: '37 */3 * * *'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
-  run-monitor:
+  monitor:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -18,7 +22,9 @@ jobs:
           python-version: '3.11'
 
       - name: Install dependencies
-        run: pip install -r requirements.txt
+        run: |
+          pip install --upgrade pip
+          pip install telethon groq requests
 
       - name: Run OSINT monitor
         env:
@@ -27,5 +33,13 @@ jobs:
           TG_SESSION_STRING: ${{ secrets.TG_SESSION_STRING }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          TARGET_CHAT_ID: ${{ secrets.TARGET_CHAT_ID }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
         run: python monitor.py
+
+      - name: Save seen_posts.json
+        run: |
+          git config --local user.email "github-actions[bot]@users.noreply.github.com"
+          git config --local user.name "github-actions[bot]"
+          git add seen_posts.json || true
+          git diff --staged --quiet || git commit -m "chore: update seen_posts.json [skip ci]"
+          git push || true
