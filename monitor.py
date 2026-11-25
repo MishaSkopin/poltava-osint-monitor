@@ -13,7 +13,7 @@ API_HASH = os.environ["TG_API_HASH"]
 SESSION_STRING = os.environ["TG_SESSION_STRING"]
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-CHAT_ID = os.environ["CHAT_ID"]
+TARGET_CHAT_ID = os.environ["TARGET_CHAT_ID"]
 
 # Канали для моніторингу
 CHANNELS = [
@@ -152,7 +152,7 @@ def send_telegram_alert(text: str) -> None:
 
     for chunk in chunks:
         payload = {
-            "chat_id": CHAT_ID,
+            "chat_id": TARGET_CHAT_ID,
             "text": chunk,
             "disable_web_page_preview": True,
         }
