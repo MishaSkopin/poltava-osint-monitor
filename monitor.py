@@ -107,7 +107,7 @@ async def collect_data(seen_set: set[str]) -> tuple[str, list[str]]:
                     comments = []
                     if message.replies and message.replies.replies > 0:
                         try:
-                            async for reply in client.iter_messages(entity, reply_to=message.id, limit=70):
+                            async for reply in client.iter_messages(entity, reply_to=message.id, limit=30):
                                 if reply.text:
                                     clean_reply = reply.text.strip().replace("\n", " ")
                                     if len(clean_reply) > 3:
