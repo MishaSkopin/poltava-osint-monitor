@@ -2,7 +2,7 @@ name: Poltava OSINT Monitor
 
 on:
   schedule:
-    - cron: '37 */3 * * *'
+    - cron: '56 * * * *'
   workflow_dispatch:
 
 permissions:
