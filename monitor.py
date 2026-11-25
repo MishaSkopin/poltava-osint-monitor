@@ -1,27 +1,29 @@
 import os
-import time
+import json
 import asyncio
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone, timedelta
 import requests
 from telethon import TelegramClient
 from telethon.sessions import StringSession
-from telethon.errors import MsgIdInvalidError
-from openai import OpenAI
+from groq import Groq
 
+# Налаштування з GitHub Secrets
 API_ID = int(os.environ["TG_API_ID"])
 API_HASH = os.environ["TG_API_HASH"]
 SESSION_STRING = os.environ["TG_SESSION_STRING"]
 GROQ_API_KEY = os.environ["GROQ_API_KEY"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
-TARGET_CHAT_ID = os.environ["TARGET_CHAT_ID"]
+CHAT_ID = os.environ["CHAT_ID"]
 
+# Канали для моніторингу
 CHANNELS = [
     "@truexapoltava",
     "@poltava_to",
 ]
 
-HOURS_BACK = 3
-MAX_COMMENTS_PER_POST = 150
+HOURS_BACK = 12
+SEEN_FILE = "seen_posts.json"
+MAX_SEEN_IDS = 1000
 
 SYSTEM_PROMPT = """
 Ти — професійний OSINT-аналітик моніторингу суспільно-політичної та інфраструктурної ситуації в Полтавській області.
@@ -51,150 +53,141 @@ SYSTEM_PROMPT = """
 """
 
 
+def load_seen_posts() -> list[str]:
+    if not os.path.exists(SEEN_FILE):
+        return []
+    try:
+        with open(SEEN_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            return data if isinstance(data, list) else []
+    except Exception as e:
+        print(f"Помилка читання {SEEN_FILE}: {e}")
+        return []
 
-async def collect_telegram_data() -> str:
+
+def save_seen_posts(seen_ids: list[str]) -> None:
+    try:
+        trimmed_ids = seen_ids[-MAX_SEEN_IDS:]
+        with open(SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump(trimmed_ids, f, ensure_ascii=False, indent=2)
+    except Exception as e:
+        print(f"Помилка запису {SEEN_FILE}: {e}")
+
+
+async def collect_data(seen_set: set[str]) -> tuple[str, list[str]]:
     cutoff_time = datetime.now(timezone.utc) - timedelta(hours=HOURS_BACK)
     collected_blocks = []
+    newly_seen_ids = []
 
     async with TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH) as client:
         for channel in CHANNELS:
             try:
                 entity = await client.get_entity(channel)
                 channel_title = getattr(entity, "title", channel)
-                channel_username = f"@{entity.username}" if getattr(entity, "username", None) else channel
+                print(f"Сканування: {channel_title} ({channel})")
 
-                async for message in client.iter_messages(entity, limit=25):
+                async for message in client.iter_messages(entity, limit=60):
                     if message.date < cutoff_time:
                         break
+
                     if not message.text:
                         continue
 
-                    post_time_local = message.date.astimezone(timezone(timedelta(hours=2))).strftime("%d.%m %H:%M")
-                    comments_list = []
+                    post_key = f"{channel}:{message.id}"
+                    if post_key in seen_set:
+                        continue
 
+                    newly_seen_ids.append(post_key)
+                    post_time = message.date.strftime("%Y-%m-%d %H:%M UTC")
+                    block = [
+                        f"=== КАНАЛ: {channel_title} ({channel}) | ПОСТ ID: {message.id} | ЧАС: {post_time} ===",
+                        f"ТЕКСТ ПОСТА:\n{message.text.strip()}",
+                    ]
+
+                    comments = []
                     if message.replies and message.replies.replies > 0:
                         try:
-                            async for reply in client.iter_messages(
-                                entity,
-                                reply_to=message.id,
-                                limit=MAX_COMMENTS_PER_POST
-                            ):
+                            async for reply in client.iter_messages(entity, reply_to=message.id, limit=70):
                                 if reply.text:
-                                    r_time = reply.date.astimezone(timezone(timedelta(hours=2))).strftime("%H:%M")
-                                    clean_text = reply.text.replace("\n", " ").strip()
-                                    comments_list.append(f"[{r_time}] {clean_text}")
-                        except MsgIdInvalidError:
-                            pass
+                                    clean_reply = reply.text.strip().replace("\n", " ")
+                                    if len(clean_reply) > 3:
+                                        comments.append(f"- {clean_reply}")
+                            await asyncio.sleep(1.5)
                         except Exception as e:
-                            print(f"Помилка читання коментарів до посту {message.id} у {channel}: {e}")
+                            print(f"Не вдалося зібрати коментарі для поста {message.id} у {channel}: {e}")
 
-                        await asyncio.sleep(1.5)
+                    if comments:
+                        block.append(f"КОМЕНТАРІ ({len(comments)} шт.):\n" + "\n".join(comments))
+                    else:
+                        block.append("КОМЕНТАРІ: відсутні або закриті.")
 
-                    block = (
-                        f"=== ДЖЕРЕЛО: {channel_title} ({channel_username}) | Час посту: {post_time_local} ===\n"
-                        f"ТЕКСТ ПОСТУ:\n{message.text}\n"
-                        f"КОМЕНТАРІ ({len(comments_list)} шт.):\n"
-                        + ("\n".join(comments_list) if comments_list else "Коментарі відсутні.")
-                        + "\n"
-                    )
-                    collected_blocks.append(block)
+                    collected_blocks.append("\n".join(block))
 
             except Exception as e:
-                print(f"Помилка обробки каналу {channel}: {e}")
+                print(f"Помилка доступу до каналу {channel}: {e}")
 
-    return "\n".join(collected_blocks)
+    return "\n\n" + ("-" * 40) + "\n\n".join(collected_blocks) if collected_blocks else "", newly_seen_ids
 
 
-def analyze_with_groq(raw_data: str) -> str:
-    if not raw_data.strip():
-        return "NO_SIGNALS"
+def analyze_with_groq(raw_text: str) -> str:
+    client = Groq(api_key=GROQ_API_KEY)
+    trimmed_data = raw_text[:18000]
 
-    trimmed_data = raw_data[:18000]
-
-    client = OpenAI(
-        api_key=GROQ_API_KEY,
-        base_url="https://api.groq.com/openai/v1",
+    response = client.chat.completions.create(
+        model="llama-3.3-70b-versatile",
+        messages=[
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": f"Проаналізуй ці дані з Telegram-каналів Полтавщини:\n\n{trimmed_data}"},
+        ],
+        temperature=0.2,
+        max_tokens=2048,
     )
-
-    # Спробуємо дізнатися актуальні доступні моделі в Groq
-    models_to_try = []
-    try:
-        available = client.models.list()
-        ids = [m.id for m in available.data if getattr(m, "id", None)]
-        print("Моделі в Groq:", ids[:15])
-        for preferred in [
-            "llama-3.3-70b-versatile",
-            "llama-3.1-8b-instant",
-            "qwen/qwen3-32b",
-            "openai/gpt-oss-120b",
-        ]:
-            if preferred in ids:
-                models_to_try.append(preferred)
-        for mid in ids:
-            if mid not in models_to_try and ("llama" in mid or "qwen" in mid or "gpt" in mid):
-                models_to_try.append(mid)
-    except Exception as e:
-        print(f"Не вдалося отримати список моделей Groq: {e}")
-
-    if not models_to_try:
-        models_to_try = ["llama-3.3-70b-versatile", "llama-3.1-8b-instant"]
-
-    last_error = None
-    for model_name in models_to_try[:4]:
-        try:
-            print(f"Аналізуємо через Groq ({model_name})...")
-            resp = client.chat.completions.create(
-                model=model_name,
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {
-                        "role": "user",
-                        "content": f"Ось зібрані пости та коментарі за останні {HOURS_BACK} год. Проаналізуй їх:\n\n{trimmed_data}",
-                    },
-                ],
-                temperature=0.2,
-            )
-            return (resp.choices[0].message.content or "").strip()
-        except Exception as e:
-            print(f"Помилка на моделі {model_name}: {e}")
-            last_error = e
-            time.sleep(2)
-
-    raise RuntimeError(f"Groq не відповів. Остання помилка: {last_error}")
+    return response.choices[0].message.content.strip()
 
 
-def send_telegram_message(text: str):
+def send_telegram_alert(text: str) -> None:
     url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    for i in range(0, len(text), 4000):
-        chunk = text[i : i + 4000]
+    max_len = 4000
+    chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)]
+
+    for chunk in chunks:
         payload = {
-            "chat_id": TARGET_CHAT_ID,
+            "chat_id": CHAT_ID,
             "text": chunk,
             "disable_web_page_preview": True,
         }
-        resp = requests.post(url, json=payload, timeout=15)
-        resp.raise_for_status()
+        resp = requests.post(url, json=payload, timeout=20)
+        if not resp.ok:
+            print(f"Помилка відправки в Telegram: {resp.status_code} {resp.text}")
 
 
 async def main():
-    print("1. Збір постів та коментарів...")
-    raw_data = await collect_telegram_data()
-    print(f"Зібрано символів даних: {len(raw_data)}")
+    seen_list = load_seen_posts()
+    seen_set = set(seen_list)
+    print(f"Завантажено вже перевірених постів: {len(seen_set)}")
 
-    if not raw_data:
-        print("Нових постів не знайдено.")
+    print("1. Збір нових постів та коментарів...")
+    raw_data, newly_seen_ids = await collect_data(seen_set)
+
+    if not raw_data.strip():
+        print("Нових постів за останні 12 годин немає.")
         return
+
+    print(f"Зібрано нових постів: {len(newly_seen_ids)} | Символів даних: {len(raw_data)}")
+
+    # Зберігаємо перевірені ID одразу після збору
+    updated_seen = seen_list + newly_seen_ids
+    save_seen_posts(updated_seen)
 
     print("2. Аналіз через Groq...")
-    report = analyze_with_groq(raw_data)
+    result = analyze_with_groq(raw_data)
+    print("Результат аналізу:\n", result)
 
-    if report == "NO_SIGNALS" or "NO_SIGNALS" in report:
-        print("Критичних негативних сигналів не виявлено. Повідомлення не надсилається.")
-        return
-
-    print("3. Відправка звіту в Telegram...")
-    send_telegram_message(report)
-    print("Готово!")
+    if result and result != "NO_SIGNALS" and "NO_SIGNALS" not in result[:25]:
+        print("3. Відправка звіту в Telegram...")
+        send_telegram_alert(result)
+    else:
+        print("3. Критичних сигналів не виявлено (NO_SIGNALS).")
 
 
 if __name__ == "__main__":
