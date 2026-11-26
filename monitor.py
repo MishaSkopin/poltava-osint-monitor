@@ -39,7 +39,6 @@ CHANNELS = [
     "@my_gotovi_poltava",
     "@huevajapoltava",
     "@typical_poltava",
-    "@polavamisto_irt",
     "@my_poltava_news",
     "@StoyakKukobi",
     "@pl_zmist",
