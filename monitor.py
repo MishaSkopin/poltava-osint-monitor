@@ -104,7 +104,7 @@ CHANNELS = [
     "@mirgorod36",
 ]
 
-HOURS_BACK = 3
+HOURS_BACK = 1
 MAX_SEEN_IDS = 5000
 
 # Файл seen_posts лежить поруч зі скриптом (працює і локально, і на GHA)
@@ -115,8 +115,8 @@ MODEL = "openai/gpt-oss-120b"
 
 # Консервативні ліміти під free-tier Groq (~8k TPM)
 TPM_LIMIT = 5800
-MAX_CHARS_PER_BATCH = 2800          # менше тексту в батчі
-MAX_OUTPUT_TOKENS_PER_BATCH = 2200  # головне виправлення
+MAX_CHARS_PER_BATCH = 3800
+MAX_OUTPUT_TOKENS_PER_BATCH = 2200
 MAX_RETRIES = 5
 
 POST_SIMILARITY_THRESHOLD = 0.72
@@ -131,7 +131,7 @@ EXTRACTION_PROMPT = """
 Ти — OSINT-аналітик моніторингу Полтавської області.
 
 Завдання: проаналізуй надані Telegram-пости та коментарі й знайди
-лише суспільно значущі негативні, кризові або конфліктні сигнали. Твій ліміт 2500, просто щоб знав
+лише суспільно значущі негативні, кризові або конфліктні сигнали.
 
 ВКЛЮЧАЙ:
 - критику та звинувачення на адресу влади, посадовців, рад, ОВА,
@@ -712,7 +712,7 @@ def format_report_locally(signals: list[dict]) -> str:
     signals = sorted(signals, key=lambda s: severity_order.get(s.get("severity"), 2))
 
     reports = []
-    for index, s in enumerate(signals, start=1):
+    for s in signals:
         sources = s.get("sources", [])
         if not isinstance(sources, list):
             sources = [str(sources)]
@@ -724,9 +724,8 @@ def format_report_locally(signals: list[dict]) -> str:
         summary = (s.get("summary") or "").strip()
         risk = (s.get("risk") or "не оцінено").strip()
 
-        # Робимо дуже коротко
         reports.append(
-            f"🚨 №{index} | {severity} | {location} — {event} ({date})\n"
+            f"🚨 | {severity} | {location} — {event} ({date})\n"
             f"Джерела: {', '.join(map(str, sources)) or 'немає'}\n"
             f"Суть: {summary}\n"
             f"Ризик: {risk}"
