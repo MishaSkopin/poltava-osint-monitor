@@ -3,6 +3,10 @@ name: Poltava OSINT Monitor
 on:
   workflow_dispatch:
 
+concurrency:
+  group: poltava-osint-monitor
+  cancel-in-progress: false
+
 permissions:
   contents: write
 
