@@ -932,7 +932,8 @@ if __name__ == "__main__":
     asyncio.run(main())
 '''
 
-out = Path("/mnt/data/osint_monitor_updated.py")
+out = Path(__file__).resolve().parent / "osint_monitor_updated.py"
+out.parent.mkdir(parents=True, exist_ok=True)
 out.write_text(code, encoding="utf-8")
 compile(code, str(out), "exec")
 print(f"Створено та перевірено синтаксис: {out}")
