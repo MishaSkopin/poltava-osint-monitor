@@ -114,9 +114,9 @@ SEEN_FILE = BASE_DIR / "seen_posts.json"
 MODEL = "openai/gpt-oss-120b"
 
 # Консервативні ліміти під free-tier Groq (~8k TPM)
-TPM_LIMIT = 6500
-MAX_CHARS_PER_BATCH = 3800
-MAX_OUTPUT_TOKENS_PER_BATCH = 1000
+TPM_LIMIT = 5800
+MAX_CHARS_PER_BATCH = 2800          # менше тексту в батчі
+MAX_OUTPUT_TOKENS_PER_BATCH = 2200  # головне виправлення
 MAX_RETRIES = 5
 
 POST_SIMILARITY_THRESHOLD = 0.72
