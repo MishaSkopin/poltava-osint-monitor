@@ -315,7 +315,7 @@ def analyze_batch_with_groq(client: Groq, batch_text: str) -> str:
                     {"role": "user", "content": f"Проаналізуй ці дані з Telegram-каналів Полтавщини:\n\n{batch_text}"},
                 ],
                 temperature=0.2,
-                max_tokens=1500,
+                max_tokens=2800,
             )
             usage = getattr(response, "usage", None)
             if usage:
