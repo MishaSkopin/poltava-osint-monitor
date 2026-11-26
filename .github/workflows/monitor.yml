@@ -1,31 +1,37 @@
 name: Poltava OSINT Monitor
 
 on:
-  workflow_dispatch:
+  workflow_dispatch:          # ручний запуск
+  # schedule:                 # розкоментуй, якщо хочеш автоматично
+  #   - cron: '0 */3 * * *'   # кожні 3 години
 
 concurrency:
   group: poltava-osint-monitor
   cancel-in-progress: false
 
 permissions:
-  contents: write
+  contents: write             # потрібно для коміту seen_posts.json
 
 jobs:
   monitor:
     runs-on: ubuntu-latest
+    timeout-minutes: 45       # захист від зависання
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Install dependencies
         run: |
-          pip install --upgrade pip
+          python -m pip install --upgrade pip
           pip install telethon groq requests
 
       - name: Run OSINT monitor
@@ -38,10 +44,20 @@ jobs:
           TARGET_CHAT_ID: ${{ secrets.TARGET_CHAT_ID }}
         run: python monitor.py
 
-      - name: Save seen_posts.json
+      - name: Commit updated seen_posts.json
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          git add seen_posts.json || true
-          git diff --staged --quiet || git commit -m "chore: update seen_posts.json [skip ci]"
-          git push || true
+          
+          if [ -f seen_posts.json ]; then
+            git add seen_posts.json
+            if git diff --staged --quiet; then
+              echo "seen_posts.json не змінився"
+            else
+              git commit -m "chore: update seen_posts.json [skip ci]"
+              git push
+              echo "seen_posts.json оновлено і запушено"
+            fi
+          else
+            echo "seen_posts.json не створений (немає нових постів або помилка)"
+          fi
