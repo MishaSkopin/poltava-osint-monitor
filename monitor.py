@@ -5,6 +5,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from difflib import SequenceMatcher
+
 from groq import Groq, RateLimitError
 import requests
 from telethon import TelegramClient
@@ -22,7 +23,7 @@ TARGET_CHAT_ID = os.environ["TARGET_CHAT_ID"]
 
 # 49 публічних Telegram-каналів Полтавської області
 CHANNELS = [
-    # Полтава (26)
+    # Полтава (25)
     "@truexapoltava",
     "@region_poltava_syrena",
     "@ppo_energy_poltava",
@@ -83,104 +84,82 @@ SEEN_FILE = "seen_posts.json"
 MAX_SEEN_IDS = 5000
 
 # Налаштування темпу та лімітів для Groq (8k TPM / 200k TPD)
-SLEEP_BETWEEN_GROQ_CALLS = 22
-MAX_GROQ_BATCHES_PER_RUN = 8
-MAX_CHARS_PER_BATCH = 7500
+GROQ_MODEL = "openai/gpt-oss-120b"
+SLEEP_BETWEEN_GROQ_CALLS = 35
+MAX_GROQ_BATCHES_PER_RUN = 14
+MAX_CHARS_PER_BATCH = 4200
+FINAL_REPORT_MAX_CHARS = 5000
 
 # Поріг схожості постів між різними каналами (0.0 .. 1.0)
 SIMILARITY_THRESHOLD = 0.72
 
 
-SYSTEM_PROMPT = """
-Ти — професійний OSINT-аналітик системи моніторингу суспільно-політичної,
-соціальної та інфраструктурної ситуації в Полтавській області.
+EXTRACT_SYSTEM_PROMPT = """
+Ти — OSINT-екстрактор фактів і сигналів для моніторингу Полтавської області.
+Проаналізуй наданий батч повідомлень і коментарів з Telegram-каналів.
 
-ТВОЯ МЕТА:
-Виявляти лише РЕАЛЬНІ, суспільно значущі негативні, кризові або конфліктні
-сигнали на основі постів Telegram-каналів та коментарів користувачів.
-Не шукай негатив там, де його немає, і не перетворюй звичайну хроніку
-на кризовий звіт.
+ТВОЄ ЗАВДАННЯ:
+Витягти ЛИШЕ реальні, суспільно значущі негативні, кризові або конфліктні події,
+пов'язані з Полтавською областю (міста, громади, вулиці, дороги, інфраструктура,
+влада, суспільні настрої).
 
-==================================================
-1. ЩО Є СИГНАЛОМ (ФІЛЬТР ВІДБОРУ)
-==================================================
+НЕ ВКЛЮЧАЙ:
+- звичайні графіки відключень світла (ГПВ/ГАВ) без аварій і масового невдоволення;
+- планові комунальні відключення/ремонти без скарг, аварій чи конфліктів;
+- одиничні ДТП, поодинокі штрафи/вироки, поодинокі підозри на хвороби без спалаху;
+- рекламу, розіграші, оголошення, побутовий спам, загальноукраїнські новини без локальної прив'язки;
+- слабкі або сумнівні інциденти (критичність нижче СЕРЕДНІЙ).
 
-До звіту потрапляють лише події та теми з Полтавської області, які мають
-ознаки реальної суспільної напруги, конфлікту або інфраструктурної кризи:
+ПРАВИЛА ДОСТОВІРНОСТІ:
+- Використовуй ТІЛЬКИ факти, цифри, дати, канали (@username) і дослівні цитати з тексту.
+- Не вигадуй нічого. Звинувачення користувачів у корупції/зловживаннях позначай як звинувачення користувачів.
+- Якщо згадується подія/рішення з іншої дати — вкажи цю дату в event_date.
 
-- СУСПІЛЬНО-ПОЛІТИЧНИЙ НЕГАТИВ: обґрунтована критика, корупційні скандали,
-  підозри у зловживаннях влади/посадовців/депутатів, конфлікти громади
-  з владою або резонансні суспільно-політичні інциденти.
-- СОЦІАЛЬНА НАПРУГА: масове обурення через тарифи, ціни чи рішення влади,
-  заклики до протестів/мітингів, блокування доріг/установ, колективні скарги.
-- КРИТИЧНА ІНФРАСТРУКТУРА: аварії на тепло-, водо-, газо- чи електромережах,
-  тривалі або масові перебої, порушення графіків, масові скарги мешканців.
-- ГРОМАДСЬКА БЕЗПЕКА: загрози масових конфліктів/заворушень або резонансні
-  події з високим суспільним резонансом та наслідками для громади.
+ПОВЕРНИ СТРОГО ВАЛІДНИЙ JSON-ОБ'ЄКТ ТАКОГО ВИГЛЯДУ (без тексту до чи після JSON):
+{
+  "events": [
+    {
+      "topic_key": "короткий ключ теми і локації, напр. оренда_квартир_полтава",
+      "title": "коротка суть події українською",
+      "category": "суспільно-політичний негатив | соціальна напруга | критична інфраструктура | громадська безпека",
+      "criticality": "ВИСОКИЙ | СЕРЕДНІЙ",
+      "confidence": "ВИСОКИЙ | СЕРЕДНІЙ | НИЗЬКИЙ",
+      "location": "населений пункт / район / вулиця / об'єкт або не встановлено",
+      "event_date": "дата події/рішення з тексту або не вказано",
+      "sources": ["@username (постів: X, коментарів: Y)"],
+      "facts": "коротко підтверджені факти, цифри, причини",
+      "comments_quotes": ["дослівна цитата з коментаря"],
+      "mood_and_risk": "коротко настрої в коментарях, причина напруги та ризик"
+    }
+  ]
+}
 
-СУВОРО НЕ ВКЛЮЧАЙ:
-- звичайні щоденні графіки відключень світла (ГПВ/ГАВ) без аварій і масового обурення;
-- планові ремонтні/комунальні відключення без скарг, аварій чи конфліктів;
-- одиничні ДТП, побутові інциденти, поодинокі штрафи/вироки або поодинокі
-  підозри на хвороби без спалаху чи суспільного резонансу;
-- рекламу, розіграші, оголошення, побутовий спам, нейтральні новини;
-- загальноукраїнські новини без прямої прив'язки та наслідків для Полтавщини;
-- сигнали з рівнем критичності НИЗЬКИЙ — виводь лише ВИСОКИЙ або СЕРЕДНІЙ.
-
-==================================================
-2. ГЕОГРАФІЯ ТА АКТУАЛЬНІСТЬ
-==================================================
-
-- Фокус: Полтавська область (Полтава, Кременчук, Горішні Плавні, Лубни,
-  Миргород, Гадяч, громади, села, вулиці, дороги, об'єкти області).
-- Не вигадуй географію, якщо її немає в тексті.
-- Звертай увагу на дату події в тексті: якщо згадується рішення або подія
-  з іншої дати, чітко вказуй це, не видаючи за новий раптовий інцидент.
-
-==================================================
-3. АНАЛІЗ КОМЕНТАРІВ ТА ДОСТОВІРНІСТЬ
-==================================================
-
-- Оцінюй зміст і повторюваність коментарів, а не лише їхню кількість.
-- Не рахуй повтори одного користувача за масову думку; відрізняй жарти,
-  сарказм і образи від фактичних претензій та локальних деталей.
-- Використовуй ВИКЛЮЧНО факти з наданих постів і коментарів.
-- Не вигадуй фактів, цифр, імен, дат чи цитат.
-- Звинувачення користувачів у корупції або порушеннях подавай саме як
-  твердження/звинувачення користувачів, а не як доведений факт.
-- Прямі цитати наводь лише дослівно з тексту, якщо вони там є.
-
-==================================================
-4. ОЦІНКА ТА ФОРМАТ ЗВІТУ
-==================================================
-
-Оцінюй кожен сигнал:
-- Рівень критичності: ВИСОКИЙ (реальна загроза протестів/блокувань, масштабна
-  аварія/криза, масове обурення з діями/наслідками) або СЕРЕДНІЙ (помітне
-  невдоволення рішеннями влади/тарифами, проблеми інфраструктури з відчутними
-  наслідками). Слабкі/одиничні епізоди — відкидай.
-- Рівень достовірності: ВИСОКИЙ (кілька незалежних джерел або конкретні факти),
-  СЕРЕДНІЙ (є конкретні повідомлення/скарги, без незалежного підтвердження),
-  НИЗЬКИЙ (одиничне непідтверджене повідомлення).
-- Масштаб поширення: ОДИНИЧНИЙ / ЛОКАЛЬНИЙ / МАСОВИЙ.
-
-Якщо значущих сигналів (ВИСОКИЙ або СЕРЕДНІЙ) немає — поверни РІВНО:
-NO_SIGNALS
-
-Якщо сигнали є — виводь без вступу і без зайвих слів, від найвищої
-критичності до нижчої. Між сигналами став розділювач:
----
-
-Формат кожного сигналу (будь лаконічним, без зайвої води):
-
-🚨 OSINT-СИГНАЛ №[номер]: Полтавська область — [коротка суть] ([дата])
-- Категорія: [категорія] | Критичність: [ВИСОКИЙ/СЕРЕДНІЙ] | Достовірність: [ВИСОКИЙ/СЕРЕДНІЙ/НИЗЬКИЙ] | Масштаб: [ОДИНИЧНИЙ/ЛОКАЛЬНИЙ/МАСОВИЙ]
-- Локація: [населений пункт / район / об'єкт або не встановлено]
-- Джерела: [канали @username, кількість постів і проаналізованих коментарів]
-- Суть та настрої: [коротко суть, емоційний фон і ключові претензії з коментарів + 1–2 точні цитати, якщо є]
-- Причина напруги та ризик: [коротко причина напруги і можливий розвиток ситуації]
+Якщо значущих подій у батчі немає, поверни: {"events": []}
 """
 
+FINAL_REPORT_SYSTEM_PROMPT = """
+Ти — професійний OSINT-аналітик системи моніторингу ситуації в Полтавській області.
+На вхід ти отримуєш уже об'єднаний та очищений від дублів список подій (у JSON).
+
+ТВОЄ ЗАВДАННЯ:
+Сформувати єдиний, структурований, лаконічний OSINT-звіт без вступів і зайвих слів.
+Розташуй сигнали від ВИСОКОЇ критичності до СЕРЕДНЬОЇ.
+Не вигадуй фактів — спирайся лише на передані дані.
+Прямі цитати наводь лише ті, що є у вхідних даних.
+
+ФОРМАТ КОЖНОГО СИГНАЛУ:
+🚨 OSINT-СИГНАЛ №[номер]: Полтавська область — [коротка суть] ([дата])
+- Категорія: [категорія] | Критичність: [ВИСОКИЙ/СЕРЕДНІЙ] | Достовірність: [ВИСОКИЙ/СЕРЕДНІЙ/НИЗЬКИЙ] | Масштаб: [ОДИНИЧНИЙ/ЛОКАЛЬНИЙ/МАСОВИЙ]
+- Локація: [локація]
+- Джерела: [об'єднані канали та лічильники постів/коментарів]
+- Суть та настрої: [коротко суть, настрої, ключові претензії + 1–2 точні цитати, якщо є]
+- Причина напруги та ризик: [коротко причина напруги та можливий розвиток]
+
+Між сигналами став розділювач:
+---
+
+Якщо подій немає або всі неактуальні — поверни РІВНО: NO_SIGNALS
+"""
 
 
 def load_seen_posts() -> list[str]:
@@ -281,7 +260,6 @@ async def collect_data(seen_set: set[str]) -> tuple[list[str], list[str]]:
                     raw_post_text = message.text.strip()
                     norm_text = normalize_for_dedup(raw_post_text)
 
-                    # Перевіряємо, чи вже є +/- такий самий пост за ці ж 3 години
                     matched_idx = None
                     if len(norm_text) >= 25 and norm_text:
                         words_a = set(norm_text.split())
@@ -370,18 +348,28 @@ def build_batches(blocks: list[str], max_chars: int) -> list[str]:
     return batches
 
 
-def analyze_batch_with_groq(client: Groq, batch_text: str) -> str:
+def call_groq_chat(
+    client: Groq,
+    system_prompt: str,
+    user_content: str,
+    max_tokens: int = 1800,
+    json_mode: bool = False,
+) -> str:
     for attempt in range(3):
         try:
-            response = client.chat.completions.create(
-                model="openai/gpt-oss-120b",
-                messages=[
-                    {"role": "system", "content": SYSTEM_PROMPT},
-                    {"role": "user", "content": f"Проаналізуй ці дані з Telegram-каналів Полтавщини:\n\n{batch_text}"},
+            kwargs = {
+                "model": GROQ_MODEL,
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_content},
                 ],
-                temperature=0.2,
-                max_tokens=2800,
-            )
+                "temperature": 0.2,
+                "max_tokens": max_tokens,
+            }
+            if json_mode:
+                kwargs["response_format"] = {"type": "json_object"}
+
+            response = client.chat.completions.create(**kwargs)
             usage = getattr(response, "usage", None)
             if usage:
                 print(
@@ -396,69 +384,161 @@ def analyze_batch_with_groq(client: Groq, batch_text: str) -> str:
             print(f"❌ Помилка запиту до Groq (спроба {attempt + 1}/3): {e}")
             time.sleep(10)
 
-    return "NO_SIGNALS"
+    return '{"events": []}' if json_mode else "NO_SIGNALS"
 
 
-def send_telegram_alert(text: str) -> None:
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    max_len = 4000
-    chunks = [text[i:i + max_len] for i in range(0, len(text), max_len)]
+def _parse_json_events(raw_text: str) -> list[dict]:
+    """Етап 1 (парсинг): дістає валідний список events із відповіді екстрактора."""
+    if not raw_text:
+        return []
+    cleaned = raw_text.strip()
+    cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned)
+    cleaned = re.sub(r"\s*```$", "", cleaned)
 
-    for chunk in chunks:
-        payload = {
-            "chat_id": TARGET_CHAT_ID,
-            "text": chunk,
-            "disable_web_page_preview": True,
-        }
-        resp = requests.post(url, json=payload, timeout=20)
-        if not resp.ok:
-            print(f"Помилка відправки в Telegram: {resp.status_code} {resp.text}")
+    try:
+        data = json.loads(cleaned)
+    except json.JSONDecodeError:
+        match = re.search(r"\{[\s\S]*\}", cleaned)
+        if not match:
+            return []
+        try:
+            data = json.loads(match.group(0))
+        except json.JSONDecodeError:
+            return []
 
-
-async def main():
-    seen_list = load_seen_posts()
-    seen_set = set(seen_list)
-    print(f"Завантажено вже перевірених постів: {len(seen_set)}")
-
-    print(f"1. Збір нових постів та коментарів за останні {HOURS_BACK} год ({len(CHANNELS)} каналів)...")
-    collected_blocks, newly_seen_ids = await collect_data(seen_set)
-
-    if newly_seen_ids:
-        updated_seen = seen_list + newly_seen_ids
-        save_seen_posts(updated_seen)
-
-    if not collected_blocks:
-        print(f"Нових унікальних постів за останні {HOURS_BACK} год немає.")
-        return
-
-    batches = build_batches(collected_blocks, MAX_CHARS_PER_BATCH)
-    batches_to_run = batches[:MAX_GROQ_BATCHES_PER_RUN]
-    print(
-        f"2. Сформовано батчів: {len(batches)}, до аналізу піде: {len(batches_to_run)} "
-        f"(таймбрейк {SLEEP_BETWEEN_GROQ_CALLS} сек між запитами)..."
-    )
-
-    groq_client = Groq(api_key=GROQ_API_KEY)
-    reports: list[str] = []
-
-    for idx, batch in enumerate(batches_to_run):
-        print(f"Аналіз батчу {idx + 1}/{len(batches_to_run)} (символів: {len(batch)})...")
-        res = analyze_batch_with_groq(groq_client, batch)
-
-        if res and res != "NO_SIGNALS" and "NO_SIGNALS" not in res[:25]:
-            reports.append(res)
-
-        if idx < len(batches_to_run) - 1:
-            print(f"⏸ Таймбрейк {SLEEP_BETWEEN_GROQ_CALLS} сек...")
-            time.sleep(SLEEP_BETWEEN_GROQ_CALLS)
-
-    if reports:
-        final_report = "\n\n---\n\n".join(reports)
-        print("3. Відправка звіту в Telegram...")
-        send_telegram_alert(final_report)
-    else:
-        print("3. Критичних сигналів не виявлено (NO_SIGNALS).")
+    events = data.get("events", []) if isinstance(data, dict) else []
+    valid: list[dict] = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            continue
+        crit = str(ev.get("criticality", "")).upper().strip()
+        if crit not in {"ВИСОКИЙ", "СЕРЕДНІЙ"}:
+            continue
+        if not str(ev.get("title", "")).strip() and not str(ev.get("facts", "")).strip():
+            continue
+        ev["criticality"] = crit
+        valid.append(ev)
+    return valid
 
 
-if __name__ == "__main__":
-    asyncio.run(main())
+def _norm_compare_str(ev: dict) -> str:
+    base = f"{ev.get('topic_key', '')} {ev.get('title', '')} {ev.get('location', '')}"
+    base = re.sub(r"[^a-zа-яіїєґ0-9_]+", " ", base.lower())
+    return re.sub(r"\s+", " ", base).strip()
+
+
+def _extract_handles_from_event(ev: dict) -> set[str]:
+    joined = " ".join(ev.get("sources") or []) + " " + str(ev.get("facts", ""))
+    return {h.lower() for h in re.findall(r"@\w+", joined)}
+
+
+def _is_same_event_json(a: dict, b: dict) -> bool:
+    key_a = str(a.get("topic_key", "")).strip().lower()
+    key_b = str(b.get("topic_key", "")).strip().lower()
+    if key_a and key_b and key_a == key_b:
+        return True
+
+    sim = SequenceMatcher(None, _norm_compare_str(a), _norm_compare_str(b)).ratio()
+    if sim >= 0.62:
+        return True
+
+    shared_handles = bool(_extract_handles_from_event(a) & _extract_handles_from_event(b))
+    if shared_handles and sim >= 0.42:
+        return True
+
+    return False
+
+
+def _merge_two_events(base: dict, inc: dict) -> dict:
+    """Об'єднує дві події з різних батчів без втрати деталей, джерел і цитат."""
+    merged = dict(base)
+
+    if len(str(inc.get("title", ""))) > len(str(base.get("title", ""))):
+        merged["title"] = inc["title"]
+
+    if len(str(inc.get("facts", ""))) > len(str(base.get("facts", ""))):
+        merged["facts"] = inc["facts"]
+    elif inc.get("facts") and str(inc["facts"]) not in str(base.get("facts", "")):
+        merged["facts"] = f"{base.get('facts', '')} {inc['facts']}".strip()
+
+    if len(str(inc.get("mood_and_risk", ""))) > len(str(base.get("mood_and_risk", ""))):
+        merged["mood_and_risk"] = inc["mood_and_risk"]
+    elif inc.get("mood_and_risk") and str(inc["mood_and_risk"]) not in str(base.get("mood_and_risk", "")):
+        merged["mood_and_risk"] = f"{base.get('mood_and_risk', '')} {inc['mood_and_risk']}".strip()
+
+    loc_b = str(base.get("location", ""))
+    loc_i = str(inc.get("location", ""))
+    if loc_i and loc_i != "не встановлено" and loc_i not in loc_b:
+        merged["location"] = loc_i if loc_b in {"", "не встановлено"} else f"{loc_b}; {loc_i}"
+
+    if not base.get("event_date") or base.get("event_date") == "не вказано":
+        if inc.get("event_date"):
+            merged["event_date"] = inc["event_date"]
+
+    if inc.get("criticality") == "ВИСОКИЙ":
+        merged["criticality"] = "ВИСОКИЙ"
+
+    srcs = list(base.get("sources") or [])
+    for s in (inc.get("sources") or []):
+        if s and s not in srcs:
+            srcs.append(s)
+    merged["sources"] = srcs
+
+    quotes = list(base.get("comments_quotes") or [])
+    for q in (inc.get("comments_quotes") or []):
+        if q and q not in quotes and len(quotes) < 4:
+            quotes.append(q)
+    merged["comments_quotes"] = quotes
+
+    return merged
+
+
+def merge_events_globally(raw_events: list[dict]) -> list[dict]:
+    """Етап 2: глобальне об'єднання однакових подій між батчами та пріоритизація."""
+    merged_list: list[dict] = []
+
+    for ev in raw_events:
+        matched_idx = None
+        for idx, existing in enumerate(merged_list):
+            if _is_same_event_json(existing, ev):
+                matched_idx = idx
+                break
+        if matched_idx is not None:
+            merged_list[matched_idx] = _merge_two_events(merged_list[matched_idx], ev)
+        else:
+            merged_list.append(dict(ev))
+
+    rank = {"ВИСОКИЙ": 0, "СЕРЕДНІЙ": 1}
+    merged_list.sort(key=lambda x: rank.get(x.get("criticality", "СЕРЕДНІЙ"), 2))
+    return merged_list
+
+
+def _renumber_signals(report_text: str, start_num: int = 1) -> tuple[str, int]:
+    """Перенумеровує блоки OSINT-СИГНАЛ поспіль і повертає (текст, наступний_номер)."""
+    blocks = [b.strip() for b in re.split(r"\n\s*---\s*\n", report_text.strip()) if b.strip()]
+    out_blocks = []
+    num = start_num
+    for blk in blocks:
+        if "OSINT-СИГНАЛ" in blk:
+            blk = re.sub(
+                r"^(🚨\s*OSINT-СИГНАЛ\s*)№?\d*\s*:",
+                rf"\1№{num}:",
+                blk,
+                count=1,
+            )
+            num += 1
+        out_blocks.append(blk)
+    return "\n\n---\n\n".join(out_blocks), num
+
+
+def build_final_osint_report(client: Groq, grouped_events: list[dict]) -> str:
+    """Етап 3: формує єдиний структурований OSINT-звіт зі згрупованих подій."""
+    if not grouped_events:
+        return "NO_SIGNALS"
+
+    chunks: list[list[dict]] = []
+    current_chunk: list[dict] = []
+    current_len = 0
+
+    for ev in grouped_events:
+        ev
