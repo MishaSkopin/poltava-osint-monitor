@@ -107,9 +107,10 @@ CHANNELS = [
 HOURS_BACK = 1
 MAX_SEEN_IDS = 5000
 
-# Файл seen_posts лежить поруч зі скриптом (працює і локально, і на GHA)
+# Файли стану лежать поруч зі скриптом (працює і локально, і на GHA)
 BASE_DIR = Path(__file__).resolve().parent
 SEEN_FILE = BASE_DIR / "seen_posts.json"
+SUBSCRIBERS_FILE = BASE_DIR / "subscribers.json"
 
 MODEL = "openai/gpt-oss-120b"
 
@@ -121,6 +122,15 @@ MAX_RETRIES = 5
 
 POST_SIMILARITY_THRESHOLD = 0.72
 SIGNAL_SIMILARITY_THRESHOLD = 0.70
+
+WELCOME_TEXT = (
+    "👋 Вітаю! Це бот моніторингу кризових та резонансних подій Полтавщини.\n\n"
+    "Що сюди потрапляє:\n"
+    "🔴 Високий рівень — гострі конфлікти, корупційні скандали, масові протести, серйозні аварії та реальні наслідки влучань.\n"
+    "🟡 Середній рівень — суспільна напруга, локальні проблеми та гучні скарги в мережі.\n\n"
+    "❌ Повітряні тривоги, рух БпЛА та планові відключення світла сюди не потрапляють — лише критично важливе + живі цитати з коментарів.\n\n"
+    "🗺 У нижньому меню доступна інтерактивна Медіакарта Полтавщини — натисни кнопку, щоб відкрити мапу."
+)
 
 
 # ============================================================
@@ -249,7 +259,7 @@ NO_SIGNALS
 
 
 # ============================================================
-# SEEN POSTS
+# SEEN POSTS & SUBSCRIBERS
 # ============================================================
 
 def load_seen_posts() -> list[str]:
@@ -273,6 +283,106 @@ def save_seen_posts(seen_ids: list[str]) -> None:
         print(f"💾 Збережено {min(len(seen_ids), MAX_SEEN_IDS)} ID у {SEEN_FILE}")
     except Exception as e:
         print(f"❌ Помилка запису {SEEN_FILE}: {e}")
+
+
+def load_subscribers_state(default_chat_id: str | None = None) -> dict:
+    data = {"last_update_id": 0, "chat_ids": []}
+    if SUBSCRIBERS_FILE.exists():
+        try:
+            with open(SUBSCRIBERS_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+            if isinstance(loaded, dict):
+                data["last_update_id"] = int(loaded.get("last_update_id", 0) or 0)
+                raw_ids = loaded.get("chat_ids", [])
+                if isinstance(raw_ids, list):
+                    data["chat_ids"] = [int(x) for x in raw_ids if str(x).lstrip("-").isdigit()]
+        except Exception as e:
+            print(f"⚠️ Помилка читання {SUBSCRIBERS_FILE}: {e}")
+
+    if default_chat_id and str(default_chat_id).lstrip("-").isdigit():
+        default_int = int(default_chat_id)
+        if default_int not in data["chat_ids"]:
+            data["chat_ids"].append(default_int)
+
+    return data
+
+
+def save_subscribers_state(state: dict) -> None:
+    try:
+        SUBSCRIBERS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(SUBSCRIBERS_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+        print(f"💾 Збережено підписників ({len(state.get('chat_ids', []))}) у {SUBSCRIBERS_FILE}")
+    except Exception as e:
+        print(f"❌ Помилка запису {SUBSCRIBERS_FILE}: {e}")
+
+
+def send_single_message(chat_id: int | str, text: str) -> tuple[bool, bool]:
+    """Повертає (успішно, чи_заблокував_користувач)."""
+    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": chat_id,
+        "text": text,
+        "disable_web_page_preview": True,
+    }
+    try:
+        response = requests.post(url, json=payload, timeout=25)
+        if response.status_code in (403, 400) and "blocked" in response.text.lower():
+            return False, True
+        if response.status_code == 403:
+            return False, True
+        if not response.ok:
+            print(f"❌ Помилка відправки в {chat_id}: {response.status_code} {response.text}")
+            return False, False
+        return True, False
+    except Exception as e:
+        print(f"❌ Помилка мережі при відправці в {chat_id}: {e}")
+        return False, False
+
+
+def sync_subscribers(default_chat_id: str | None = None) -> list[int]:
+    state = load_subscribers_state(default_chat_id)
+    offset = state.get("last_update_id", 0) + 1
+
+    try:
+        url = f"https://api.telegram.org/bot{BOT_TOKEN}/getUpdates"
+        resp = requests.get(url, params={"offset": offset, "timeout": 5}, timeout=15)
+        resp.raise_for_status()
+        updates = resp.json().get("result", [])
+    except Exception as e:
+        print(f"⚠️ Не вдалося отримати оновлення підписників (getUpdates): {e}")
+        return state["chat_ids"]
+
+    changed = bool(updates)
+    for upd in updates:
+        upd_id = upd.get("update_id", 0)
+        if upd_id >= state.get("last_update_id", 0):
+            state["last_update_id"] = upd_id
+
+        msg = upd.get("message") or {}
+        text = (msg.get("text") or "").strip()
+        chat = msg.get("chat") or {}
+        chat_id = chat.get("id")
+
+        if not chat_id:
+            continue
+
+        if text.startswith("/start"):
+            if chat_id not in state["chat_ids"]:
+                state["chat_ids"].append(chat_id)
+            send_single_message(chat_id, WELCOME_TEXT)
+        elif text.startswith("/stop"):
+            if chat_id in state["chat_ids"]:
+                state["chat_ids"].remove(chat_id)
+            send_single_message(
+                chat_id,
+                "🔕 Ви відписалися від розсилки. Щоб повернутися — натисніть /start.",
+            )
+
+    if changed:
+        save_subscribers_state(state)
+
+    return state["chat_ids"]
 
 
 # ============================================================
@@ -344,7 +454,7 @@ def merge_signal_records(signals: list[dict]) -> list[dict]:
                 old_values = [str(old_values)]
             if not isinstance(new_values, list):
                 new_values = [str(new_values)]
-            match[key] = list(dict.fromkeys(old_values + new_values))
+            match[key] = list(dict.fromkeys(old_values + new_values))[:3] if key == "quotes" else list(dict.fromkeys(old_values + new_values))
 
         if signal.get("severity") == "ВИСОКИЙ":
             match["severity"] = "ВИСОКИЙ"
@@ -617,7 +727,7 @@ def groq_json_call(
             content = response.choices[0].message.content or ""
             return extract_json(content)
 
-        except RateLimitError as e:
+        except RateLimitError:
             wait_seconds = min(120, 25 * (attempt + 1))
             print(f"⏳ 429 RateLimit, спроба {attempt + 1}/{MAX_RETRIES}, чекаю {wait_seconds}с")
             time.sleep(wait_seconds)
@@ -717,6 +827,7 @@ def generate_final_report(client: Groq, pacer: TokenPacer, signals: list[dict]) 
 
 def format_report_locally(signals: list[dict]) -> str:
     severity_order = {"ВИСОКИЙ": 0, "СЕРЕДНІЙ": 1}
+    severity_icon = {"ВИСОКИЙ": "🔴", "СЕРЕДНІЙ": "🟡"}
     signals = sorted(signals, key=lambda s: severity_order.get(s.get("severity"), 2))
 
     reports = []
@@ -725,19 +836,30 @@ def format_report_locally(signals: list[dict]) -> str:
         if not isinstance(sources, list):
             sources = [str(sources)]
 
+        quotes = s.get("quotes", [])
+        if not isinstance(quotes, list):
+            quotes = [str(quotes)] if quotes else []
+        quotes = [str(q).strip() for q in quotes if str(q).strip()][:3]
+
         location = s.get("location", "не встановлено")
         event = s.get("event", "Подія")
         date = s.get("date", "дата невідома")
-        severity = s.get("severity", "?")
+        severity = s.get("severity", "СЕРЕДНІЙ")
+        icon = severity_icon.get(severity, "🟡")
         summary = (s.get("summary") or "").strip()
         risk = (s.get("risk") or "не оцінено").strip()
 
-        reports.append(
-            f"🚨 | {severity} | {location} — {event} ({date})\n"
-            f"Джерела: {', '.join(map(str, sources)) or 'немає'}\n"
-            f"Суть: {summary}\n"
-            f"Ризик: {risk}"
-        )
+        lines = [
+            f"{icon} | {severity} | {location} — {event} ({date})",
+            f"Джерела: {', '.join(map(str, sources)) or 'немає'}",
+            f"Суть: {summary}",
+        ]
+        if quotes:
+            formatted_quotes = " | ".join(f"«{q}»" for q in quotes)
+            lines.append(f"Коментарі: {formatted_quotes}")
+        lines.append(f"Ризик: {risk}")
+
+        reports.append("\n".join(lines))
 
     return "\n\n".join(reports) if reports else "NO_SIGNALS"
 
@@ -746,10 +868,7 @@ def format_report_locally(signals: list[dict]) -> str:
 # TELEGRAM: ВІДПРАВЛЕННЯ
 # ============================================================
 
-def send_telegram_alert(text: str) -> None:
-    url = f"https://api.telegram.org/bot{BOT_TOKEN}/sendMessage"
-    max_len = 3900
-
+def split_text_chunks(text: str, max_len: int = 3900) -> list[str]:
     chunks = []
     remaining = text
 
@@ -763,21 +882,32 @@ def send_telegram_alert(text: str) -> None:
     if remaining:
         chunks.append(remaining)
 
-    for i, chunk in enumerate(chunks, 1):
-        payload = {
-            "chat_id": TARGET_CHAT_ID,
-            "text": chunk,
-            "disable_web_page_preview": True,
-        }
+    return chunks
 
-        try:
-            response = requests.post(url, json=payload, timeout=25)
-            if not response.ok:
-                print(f"❌ Помилка відправки частини {i}: {response.status_code} {response.text}")
-            else:
-                print(f"✅ Відправлено частину {i}/{len(chunks)}")
-        except Exception as e:
-            print(f"❌ Помилка мережі при відправці: {e}")
+
+def broadcast_telegram_alert(text: str, chat_ids: list[int]) -> None:
+    chunks = split_text_chunks(text, max_len=3900)
+    state = load_subscribers_state(TARGET_CHAT_ID)
+    blocked_ids: set[int] = set()
+
+    for cid in chat_ids:
+        user_blocked = False
+        for i, chunk in enumerate(chunks, 1):
+            ok, was_blocked = send_single_message(cid, chunk)
+            if was_blocked:
+                user_blocked = True
+                blocked_ids.add(cid)
+                print(f"🚫 Користувач {cid} заблокував бота — видаляю зі списку")
+                break
+            if ok:
+                print(f"✅ [{cid}] Відправлено частину {i}/{len(chunks)}")
+
+        if user_blocked:
+            continue
+
+    if blocked_ids:
+        state["chat_ids"] = [x for x in state["chat_ids"] if x not in blocked_ids]
+        save_subscribers_state(state)
 
 
 # ============================================================
@@ -789,7 +919,12 @@ async def main():
     print(f"OSINT Monitor | {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
     print(f"Каналів: {len(CHANNELS)} | HOURS_BACK: {HOURS_BACK}")
     print(f"Seen file: {SEEN_FILE}")
+    print(f"Subscribers file: {SUBSCRIBERS_FILE}")
     print("=" * 60)
+
+    # Одразу підхоплюємо нових підписників (/start) та надсилаємо їм вітання
+    subscriber_ids = sync_subscribers(TARGET_CHAT_ID)
+    print(f"Активних отримувачів: {len(subscriber_ids)}")
 
     seen_list = load_seen_posts()
     seen_set = set(seen_list)
@@ -845,8 +980,8 @@ async def main():
     final_report = generate_final_report(groq_client, pacer, globally_merged)
 
     if final_report and final_report != "NO_SIGNALS":
-        print("\n4. Відправка звіту в Telegram...")
-        send_telegram_alert(final_report)
+        print("\n4. Відправка звіту підписникам у Telegram...")
+        broadcast_telegram_alert(final_report, subscriber_ids)
         print("✅ Готово.")
     else:
         print("\n4. Значущих сигналів не виявлено (NO_SIGNALS).")
