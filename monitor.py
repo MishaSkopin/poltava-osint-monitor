@@ -106,11 +106,14 @@ CHANNELS = [
 
 HOURS_BACK = 1
 MAX_SEEN_IDS = 5000
+SENT_SIGNALS_WINDOW_HOURS = 48
+MAX_SENT_SIGNALS = 300
 
 # Файли стану лежать поруч зі скриптом (працює і локально, і на GHA)
 BASE_DIR = Path(__file__).resolve().parent
 SEEN_FILE = BASE_DIR / "seen_posts.json"
 SUBSCRIBERS_FILE = BASE_DIR / "subscribers.json"
+SENT_SIGNALS_FILE = BASE_DIR / "sent_signals.json"
 
 MODEL = "openai/gpt-oss-120b"
 
@@ -303,7 +306,6 @@ EXTRACTION_PROMPT = """
 """
 
 
-
 MERGE_PROMPT = """
 Ти — старший OSINT-аналітик, відповідальний за глобальну
 дедуплікацію сигналів моніторингу Полтавської області.
@@ -390,6 +392,35 @@ MERGE_PROMPT = """
 """
 
 
+SENT_COMPARE_PROMPT = """
+Ти — старший OSINT-аналітик моніторингу Полтавської області.
+Порівняй НОВІ сигнали з БАЗОЮ ВЖЕ НАДІСЛАНИХ СИГНАЛІВ за останні 48 годин.
+
+Для кожного нового сигналу визнач статус:
+- "новий": раніше такої події в базі за останні 48 годин не було.
+- "повтор": та сама подія, нових важливих фактів, рішень чи суттєвих деталей немає.
+- "суттєве оновлення": та сама подія, але з'явилися нові суттєві факти або деталі (наприклад, рішення суду, початок розслідування, підозра, затримання, зміна статусу чи серйозні наслідки).
+
+Поверни ТІЛЬКИ валідний JSON:
+{
+  "decisions": [
+    {
+      "new_index": 0,
+      "matched_id": null,
+      "status": "новий | повтор | суттєве оновлення",
+      "category": "коротка категорія",
+      "location": "населений пункт або область",
+      "description": "короткий опис суті події та актуальних деталей",
+      "should_report": true
+    }
+  ]
+}
+
+Правила:
+- "повтор" -> should_report = false.
+- "новий" або "суттєве оновлення" -> should_report = true.
+- Не вигадуй фактів. Не додавай Markdown або пояснень поза JSON.
+"""
 
 
 FINAL_PROMPT = """
@@ -452,11 +483,21 @@ NO_SIGNALS
 """
 
 
-
-
 # ============================================================
-# SEEN POSTS & SUBSCRIBERS
+# SEEN POSTS, SUBSCRIBERS & SENT SIGNALS
 # ============================================================
+
+def parse_iso_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            return dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
 
 def load_seen_posts() -> list[str]:
     if not SEEN_FILE.exists():
@@ -511,6 +552,51 @@ def save_subscribers_state(state: dict) -> None:
         print(f"💾 Збережено підписників ({len(state.get('chat_ids', []))}) у {SUBSCRIBERS_FILE}")
     except Exception as e:
         print(f"❌ Помилка запису {SUBSCRIBERS_FILE}: {e}")
+
+
+def load_sent_signals() -> list[dict]:
+    if not SENT_SIGNALS_FILE.exists():
+        return []
+    try:
+        with open(SENT_SIGNALS_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, list) else []
+    except Exception as e:
+        print(f"⚠️ Помилка читання {SENT_SIGNALS_FILE}: {e}")
+        return []
+
+
+def prune_old_sent_signals(signals: list[dict], hours: int = SENT_SIGNALS_WINDOW_HOURS) -> list[dict]:
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=hours)
+    kept: list[dict] = []
+    for item in signals:
+        if not isinstance(item, dict):
+            continue
+        ref_dt = parse_iso_dt(item.get("last_seen")) or parse_iso_dt(item.get("first_seen"))
+        if ref_dt is None or ref_dt >= cutoff:
+            kept.append(item)
+    return kept[-MAX_SENT_SIGNALS:]
+
+
+def save_sent_signals(signals: list[dict]) -> None:
+    try:
+        SENT_SIGNALS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        pruned = prune_old_sent_signals(signals)
+        with open(SENT_SIGNALS_FILE, "w", encoding="utf-8") as f:
+            json.dump(pruned, f, ensure_ascii=False, indent=2)
+        print(f"💾 Збережено сигналів у базі ({len(pruned)}) у {SENT_SIGNALS_FILE}")
+    except Exception as e:
+        print(f"❌ Помилка запису {SENT_SIGNALS_FILE}: {e}")
+
+
+def next_incident_id(existing: list[dict]) -> str:
+    max_num = 0
+    for item in existing:
+        inc_id = str(item.get("id", ""))
+        m = re.search(r"incident_(\d+)", inc_id)
+        if m:
+            max_num = max(max_num, int(m.group(1)))
+    return f"incident_{max_num + 1:03d}"
 
 
 def send_single_message(chat_id: int | str, text: str) -> tuple[bool, bool]:
@@ -650,7 +736,11 @@ def merge_signal_records(signals: list[dict]) -> list[dict]:
                 old_values = [str(old_values)]
             if not isinstance(new_values, list):
                 new_values = [str(new_values)]
-            match[key] = list(dict.fromkeys(old_values + new_values))[:3] if key == "quotes" else list(dict.fromkeys(old_values + new_values))
+            match[key] = (
+                list(dict.fromkeys(old_values + new_values))[:3]
+                if key == "quotes"
+                else list(dict.fromkeys(old_values + new_values))
+            )
 
         if signal.get("severity") == "ВИСОКИЙ":
             match["severity"] = "ВИСОКИЙ"
@@ -666,6 +756,132 @@ def merge_signal_records(signals: list[dict]) -> list[dict]:
             match["scale"] = "МАСОВИЙ"
 
     return merged
+
+
+def reconcile_with_sent_signals(
+    client: Groq,
+    pacer: TokenPacer,
+    new_signals: list[dict],
+    sent_history: list[dict],
+) -> tuple[list[dict], list[dict]]:
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    history = prune_old_sent_signals(sent_history)
+
+    if not new_signals:
+        return [], history
+
+    compact_history = [
+        {
+            "id": h.get("id"),
+            "location": h.get("location"),
+            "category": h.get("category"),
+            "description": h.get("description"),
+            "sources": h.get("sources", []),
+            "last_seen": h.get("last_seen"),
+        }
+        for h in history
+    ]
+
+    compact_new = [
+        {
+            "index": i,
+            "event": s.get("event"),
+            "location": s.get("location"),
+            "category": s.get("category"),
+            "summary": s.get("summary"),
+            "evidence": s.get("evidence"),
+            "sources": s.get("sources", []),
+        }
+        for i, s in enumerate(new_signals)
+    ]
+
+    decisions_by_idx: dict[int, dict] = {}
+    if compact_history:
+        try:
+            payload = json.dumps(
+                {
+                    "recent_48h_signals": compact_history,
+                    "new_signals": compact_new,
+                },
+                ensure_ascii=False,
+            )
+            res = groq_json_call(client, pacer, SENT_COMPARE_PROMPT, payload, 1400)
+            for d in res.get("decisions", []):
+                if isinstance(d, dict) and isinstance(d.get("new_index"), int):
+                    decisions_by_idx[d["new_index"]] = d
+        except Exception as e:
+            print(f"⚠️ Не вдалося порівняти з базою 48г через LLM: {e}")
+
+    by_id = {str(h.get("id")): h for h in history if h.get("id")}
+    signals_to_report: list[dict] = []
+
+    for idx, sig in enumerate(new_signals):
+        dec = decisions_by_idx.get(idx, {})
+        status = dec.get("status")
+        if status not in ("новий", "повтор", "суттєве оновлення"):
+            status = "новий"
+
+        matched_id = dec.get("matched_id")
+        matched_record = by_id.get(str(matched_id)) if matched_id else None
+
+        if matched_record is None and status != "новий":
+            for h in history:
+                candidate = {
+                    "event": h.get("description", ""),
+                    "summary": h.get("description", ""),
+                    "location": h.get("location", ""),
+                }
+                if signal_similarity(sig, candidate) >= SIGNAL_SIMILARITY_THRESHOLD:
+                    matched_record = h
+                    break
+
+        sig_sources = sig.get("sources", [])
+        if not isinstance(sig_sources, list):
+            sig_sources = [str(sig_sources)] if sig_sources else []
+
+        location = (dec.get("location") or sig.get("location") or "не встановлено").strip()
+        category = (dec.get("category") or sig.get("category") or "критика влади").strip()
+        description = (dec.get("description") or sig.get("summary") or sig.get("event") or "").strip()
+
+        if matched_record is not None and status in ("повтор", "суттєве оновлення"):
+            old_sources = matched_record.get("sources", [])
+            if not isinstance(old_sources, list):
+                old_sources = [str(old_sources)] if old_sources else []
+            matched_record["sources"] = list(dict.fromkeys(old_sources + sig_sources))
+            matched_record["last_seen"] = now_iso
+            matched_record["status"] = status
+            if status == "суттєве оновлення" and description:
+                matched_record["description"] = description
+            if location and not matched_record.get("location"):
+                matched_record["location"] = location
+        else:
+            status = "новий"
+            new_id = next_incident_id(history)
+            record = {
+                "id": new_id,
+                "location": location,
+                "category": category,
+                "description": description,
+                "sources": list(dict.fromkeys(sig_sources)),
+                "status": "новий",
+                "first_seen": now_iso,
+                "last_seen": now_iso,
+            }
+            history.append(record)
+            by_id[new_id] = record
+
+        should_report = dec.get("should_report")
+        if should_report is None:
+            should_report = status in ("новий", "суттєве оновлення")
+
+        if should_report and status in ("новий", "суттєве оновлення"):
+            enriched = dict(sig)
+            enriched["_status"] = status
+            if status == "суттєве оновлення":
+                enriched["event"] = f"[ОНОВЛЕННЯ] {enriched.get('event', 'Подія')}"
+            signals_to_report.append(enriched)
+
+    return signals_to_report, prune_old_sent_signals(history)
 
 
 # ============================================================
@@ -1116,6 +1332,7 @@ async def main():
     print(f"Каналів: {len(CHANNELS)} | HOURS_BACK: {HOURS_BACK}")
     print(f"Seen file: {SEEN_FILE}")
     print(f"Subscribers file: {SUBSCRIBERS_FILE}")
+    print(f"Sent signals file: {SENT_SIGNALS_FILE}")
     print("=" * 60)
 
     # Одразу підхоплюємо нових підписників (/start) та надсилаємо їм вітання
@@ -1125,6 +1342,10 @@ async def main():
     seen_list = load_seen_posts()
     seen_set = set(seen_list)
     print(f"Завантажено вже перевірених постів: {len(seen_set)}")
+
+    sent_history = load_sent_signals()
+    pruned_history = prune_old_sent_signals(sent_history)
+    print(f"Завантажено сигналів у базі (48г): {len(pruned_history)}")
 
     print(f"\n1. Збір постів за останні {HOURS_BACK} год...")
     posts, newly_seen_ids = await collect_data(seen_set)
@@ -1173,14 +1394,22 @@ async def main():
     globally_merged = merge_with_model(groq_client, pacer, locally_merged)
     print(f"Після глобального об'єднання: {len(globally_merged)}")
 
-    final_report = generate_final_report(groq_client, pacer, globally_merged)
+    signals_to_report, updated_sent_history = reconcile_with_sent_signals(
+        groq_client, pacer, globally_merged, pruned_history
+    )
+    print(f"До звіту (нові / суттєві оновлення): {len(signals_to_report)}")
+
+    final_report = generate_final_report(groq_client, pacer, signals_to_report)
 
     if final_report and final_report != "NO_SIGNALS":
         print("\n4. Відправка звіту підписникам у Telegram...")
         broadcast_telegram_alert(final_report, subscriber_ids)
+        save_sent_signals(updated_sent_history)
         print("✅ Готово.")
     else:
-        print("\n4. Значущих сигналів не виявлено (NO_SIGNALS).")
+        if updated_sent_history != pruned_history:
+            save_sent_signals(updated_sent_history)
+        print("\n4. Нових або суттєво оновлених сигналів немає (NO_SIGNALS).")
 
 
 if __name__ == "__main__":
