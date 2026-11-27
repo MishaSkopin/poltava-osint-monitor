@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write             # потрібно для коміту seen_posts.json
+  contents: write             # потрібно для коміту seen_posts.json та subscribers.json
 
 jobs:
   monitor:
@@ -42,22 +42,28 @@ jobs:
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           TARGET_CHAT_ID: ${{ secrets.TARGET_CHAT_ID }}
-        run: python monitor.py
+        run: python -u monitor.py
 
-      - name: Commit updated seen_posts.json
+      - name: Commit updated state files
         run: |
           git config --local user.email "github-actions[bot]@users.noreply.github.com"
           git config --local user.name "github-actions[bot]"
-          
-          if [ -f seen_posts.json ]; then
-            git add seen_posts.json
-            if git diff --staged --quiet; then
-              echo "seen_posts.json не змінився"
-            else
-              git commit -m "chore: update seen_posts.json [skip ci]"
-              git push
-              echo "seen_posts.json оновлено і запушено"
-            fi
+
+          FILES_TO_ADD=""
+          [ -f seen_posts.json ] && FILES_TO_ADD="$FILES_TO_ADD seen_posts.json"
+          [ -f subscribers.json ] && FILES_TO_ADD="$FILES_TO_ADD subscribers.json"
+
+          if [ -z "$FILES_TO_ADD" ]; then
+            echo "Файли стану не знайдені"
+            exit 0
+          fi
+
+          git add $FILES_TO_ADD
+
+          if git diff --staged --quiet; then
+            echo "seen_posts.json та subscribers.json не змінилися"
           else
-            echo "seen_posts.json не створений (немає нових постів або помилка)"
+            git commit -m "chore: update seen_posts.json and subscribers.json [skip ci]"
+            git push
+            echo "Файли стану оновлено і запушено"
           fi
