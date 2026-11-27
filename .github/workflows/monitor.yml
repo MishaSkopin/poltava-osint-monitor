@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: false
 
 permissions:
-  contents: write             # потрібно для коміту seen_posts.json та subscribers.json
+  contents: write             # потрібно для коміту файлів стану
 
 jobs:
   monitor:
@@ -52,6 +52,7 @@ jobs:
           FILES_TO_ADD=""
           [ -f seen_posts.json ] && FILES_TO_ADD="$FILES_TO_ADD seen_posts.json"
           [ -f subscribers.json ] && FILES_TO_ADD="$FILES_TO_ADD subscribers.json"
+          [ -f sent_signals.json ] && FILES_TO_ADD="$FILES_TO_ADD sent_signals.json"
 
           if [ -z "$FILES_TO_ADD" ]; then
             echo "Файли стану не знайдені"
@@ -61,9 +62,9 @@ jobs:
           git add $FILES_TO_ADD
 
           if git diff --staged --quiet; then
-            echo "seen_posts.json та subscribers.json не змінилися"
+            echo "Файли стану не змінилися"
           else
-            git commit -m "chore: update seen_posts.json and subscribers.json [skip ci]"
+            git commit -m "chore: update state files [skip ci]"
             git push
             echo "Файли стану оновлено і запушено"
           fi
