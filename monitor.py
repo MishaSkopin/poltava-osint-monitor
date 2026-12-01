@@ -105,6 +105,7 @@ CHANNELS = [
 ]
 
 HOURS_BACK = 1
+SEEN_TTL_HOURS = 48
 MAX_SEEN_IDS = 5000
 SENT_SIGNALS_WINDOW_HOURS = 48
 MAX_SENT_SIGNALS = 300
@@ -183,6 +184,10 @@ EXTRACTION_PROMPT = """
 - земельні, бюджетні та тендерні схеми;
 - конфлікт інтересів;
 - незаконне використання комунального майна.
+Особлива увага корупційним кейсам: не відсікай їх лише через те, що
+в тексті ще триває перевірка або розслідування. Зберігай у summary та
+evidence конкретні деталі справи (фігурантів/органи, суми, тендери,
+землю/бюджет, суть звинувачень або рішень), щоб не втратити сенс.
 
 3. СУСПІЛЬНЕ НЕВдоволення:
 - масові скарги на рішення влади;
@@ -286,9 +291,9 @@ EXTRACTION_PROMPT = """
       "location": "конкретна локація або не встановлено",
       "date": "дата або не встановлено",
       "target": "орган влади, посадовець або установа, яких критикують",
-      "summary": "короткий опис суті проблеми",
+      "summary": "змістовний опис суті проблеми, фігурантів/органу та претензій (2–4 речення без втрати деталей)",
       "public_mood": "що саме обурює людей, які претензії вони висувають",
-      "evidence": "фактична основа сигналу",
+      "evidence": "фактична основа сигналу (факти, цифри, тендери, рішення або звинувачення)",
       "sources": ["назви каналів"],
       "quotes": [
         "дослівна цитата коментаря 1",
@@ -369,7 +374,8 @@ MERGE_PROMPT = """
 
 НЕ ВТРАЧАЙ ІНФОРМАЦІЮ:
 Якщо один пост містить важливі деталі, а інший — додаткові
-факти або коментарі, об'єднай їх у загальному summary/evidence.
+факти або коментарі, об'єднай їх у загальному summary/evidence,
+зберігаючи ключові деталі корупційних справ, сум, тендерів і звинувачень.
 
 Не вигадуй відсутні дані.
 
@@ -396,10 +402,14 @@ SENT_COMPARE_PROMPT = """
 Ти — старший OSINT-аналітик моніторингу Полтавської області.
 Порівняй НОВІ сигнали з БАЗОЮ ВЖЕ НАДІСЛАНИХ СИГНАЛІВ за останні 48 годин.
 
-Для кожного нового сигналу визнач статус:
-- "новий": раніше такої події в базі за останні 48 годин не було.
-- "повтор": та сама подія, нових важливих фактів, рішень чи суттєвих деталей немає.
-- "суттєве оновлення": та сама подія, але з'явилися нові суттєві факти або деталі (наприклад, рішення суду, початок розслідування, підозра, затримання, зміна статусу чи серйозні наслідки).
+Будь уважним, щоб не заблокувати різні епізоди або нові факти як "повтор":
+- "новий": інша подія, інший епізод, інше рішення, тендер, справа або скарга, якої раніше не було в базі за 48 годин.
+- "повтор": фактично та сама подія і ті самі обставини, без нових важливих фактів, рішень, фігурантів, сум чи зрушень.
+- "суттєве оновлення": та сама подія/справа, але з'явилися нові суттєві факти або деталі (рішення суду, підозра, обшук, затримання, суми/тендери, зміна статусу, серйозні наслідки чи нові докази).
+
+У полі description для бази зберігай детальний змістовний опис (суть,
+ключові учасники/органи, важливі факти та актуальні деталі), щоб не
+губити контекст при подальших звіряннях.
 
 Поверни ТІЛЬКИ валідний JSON:
 {
@@ -410,7 +420,7 @@ SENT_COMPARE_PROMPT = """
       "status": "новий | повтор | суттєве оновлення",
       "category": "коротка категорія",
       "location": "населений пункт або область",
-      "description": "короткий опис суті події та актуальних деталей",
+      "description": "детальний змістовний опис події, учасників і ключових фактів",
       "should_report": true
     }
   ]
@@ -426,7 +436,7 @@ SENT_COMPARE_PROMPT = """
 FINAL_PROMPT = """
 Ти — OSINT-аналітик моніторингу Полтавської області.
 
-Сформуй короткий звіт українською мовою на основі отриманого JSON.
+Сформуй звіт українською мовою на основі отриманого JSON.
 
 Виводь виключно унікальні сигнали, які стосуються критики
 органів влади, посадовців, депутатів, місцевого самоврядування,
@@ -440,7 +450,9 @@ FINAL_PROMPT = """
 - Не вигадуй інформацію, цитати або локації.
 - Дату в заголовку картки НЕ вказуй.
 - Якщо локація невідома — не вказуй її.
-- Скорочуй опис поста, зберігаючи головну суть (1–3 речення).
+- Опис має бути змістовним і точним (2–4 речення): зберігай суть події,
+  хто фігурує/критикується та ключові деталі (особливо в корупційних кейсах),
+  не обрізаючи до поверхневої фрази.
 - Коментарі наводь ДОСЛІВНО з поля quotes, без перефразування.
 - Використовуй до 7 найзмістовніших коментарів на один сигнал.
 - Якщо масив quotes не порожній — ОБОВ'ЯЗКОВО додавай блок "Коментарі:".
@@ -451,7 +463,7 @@ FINAL_PROMPT = """
 
 🔴 | [Назва каналу (@username)] | [Місто, район або область]
 
-[Коротка суть події — 1–3 речення.]
+[Змістовна суть події та ключові деталі — 2–4 речення.]
 
 Коментарі:
 «Дослівна цитата 1»
@@ -488,25 +500,52 @@ def parse_iso_dt(value: str | None) -> datetime | None:
         return None
 
 
-def load_seen_posts() -> list[str]:
+def load_seen_posts() -> dict[str, str]:
+    """Повертає словник {post_key: iso_timestamp_utc}."""
     if not SEEN_FILE.exists():
-        return []
+        return {}
 
     try:
         with open(SEEN_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
-        return data if isinstance(data, list) else []
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+
+        if isinstance(data, list):
+            trimmed = [str(x) for x in data[-MAX_SEEN_IDS:]]
+            return {k: now_iso for k in trimmed}
+
+        if isinstance(data, dict):
+            return {str(k): str(v) for k, v in data.items()}
+
+        return {}
     except Exception as e:
         print(f"⚠️ Помилка читання {SEEN_FILE}: {e}")
-        return []
+        return {}
 
 
-def save_seen_posts(seen_ids: list[str]) -> None:
+def prune_seen_posts(seen_map: dict[str, str], ttl_hours: int = SEEN_TTL_HOURS) -> dict[str, str]:
+    cutoff = datetime.now(timezone.utc) - timedelta(hours=ttl_hours)
+    kept: dict[str, str] = {}
+
+    for post_key, ts_str in seen_map.items():
+        dt = parse_iso_dt(ts_str)
+        if dt is None or dt >= cutoff:
+            kept[post_key] = ts_str
+
+    if len(kept) > MAX_SEEN_IDS:
+        kept = dict(list(kept.items())[-MAX_SEEN_IDS:])
+
+    return kept
+
+
+def save_seen_posts(seen_map: dict[str, str]) -> None:
     try:
         SEEN_FILE.parent.mkdir(parents=True, exist_ok=True)
+        pruned = prune_seen_posts(seen_map)
         with open(SEEN_FILE, "w", encoding="utf-8") as f:
-            json.dump(seen_ids[-MAX_SEEN_IDS:], f, ensure_ascii=False, indent=2)
-        print(f"💾 Збережено {min(len(seen_ids), MAX_SEEN_IDS)} ID у {SEEN_FILE}")
+            json.dump(pruned, f, ensure_ascii=False, indent=2)
+        print(f"💾 Збережено {len(pruned)} ID (TTL {SEEN_TTL_HOURS}г) у {SEEN_FILE}")
     except Exception as e:
         print(f"❌ Помилка запису {SEEN_FILE}: {e}")
 
@@ -726,7 +765,7 @@ def merge_signal_records(signals: list[dict]) -> list[dict]:
             if not isinstance(new_values, list):
                 new_values = [str(new_values)]
             match[key] = (
-                list(dict.fromkeys(old_values + new_values))[:3]
+                list(dict.fromkeys(old_values + new_values))[:7]
                 if key == "quotes"
                 else list(dict.fromkeys(old_values + new_values))
             )
@@ -734,7 +773,7 @@ def merge_signal_records(signals: list[dict]) -> list[dict]:
         if signal.get("severity") == "ВИСОКИЙ":
             match["severity"] = "ВИСОКИЙ"
 
-        for key in ("summary", "public_mood", "cause", "risk"):
+        for key in ("summary", "evidence", "public_mood", "cause", "risk"):
             if len(str(signal.get(key, ""))) > len(str(match.get(key, ""))):
                 match[key] = signal[key]
 
@@ -1056,13 +1095,27 @@ def merge_with_model(client: Groq, pacer: TokenPacer, signals: list[dict]) -> li
     return signals
 
 
+def _build_detailed_description(sig: dict, dec: dict) -> str:
+    parts = []
+    for key in ("event", "target", "summary", "evidence", "public_mood"):
+        val = str(sig.get(key) or "").strip()
+        if val and val.lower() not in ("не встановлено", "немає"):
+            parts.append(val)
+
+    detailed = " | ".join(dict.fromkeys(parts))
+    dec_desc = str(dec.get("description") or "").strip()
+    if len(detailed) > len(dec_desc):
+        return detailed
+    return dec_desc or detailed
+
+
 def reconcile_with_sent_signals(
     client: Groq,
     pacer: TokenPacer,
     new_signals: list[dict],
     sent_history: list[dict],
 ) -> tuple[list[dict], list[dict]]:
-    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    now_iso = datetime.now(timezone.utc).isoformat()
     history = prune_old_sent_signals(sent_history)
 
     if not new_signals:
@@ -1086,9 +1139,12 @@ def reconcile_with_sent_signals(
             "event": s.get("event"),
             "location": s.get("location"),
             "category": s.get("category"),
+            "target": s.get("target"),
             "summary": s.get("summary"),
             "evidence": s.get("evidence"),
+            "public_mood": s.get("public_mood"),
             "sources": s.get("sources", []),
+            "quotes": s.get("quotes", []),
         }
         for i, s in enumerate(new_signals)
     ]
@@ -1103,7 +1159,7 @@ def reconcile_with_sent_signals(
                 },
                 ensure_ascii=False,
             )
-            res = groq_json_call(client, pacer, SENT_COMPARE_PROMPT, payload, 1400)
+            res = groq_json_call(client, pacer, SENT_COMPARE_PROMPT, payload, 1600)
             for d in res.get("decisions", []):
                 if isinstance(d, dict) and isinstance(d.get("new_index"), int):
                     decisions_by_idx[d["new_index"]] = d
@@ -1139,7 +1195,7 @@ def reconcile_with_sent_signals(
 
         location = (dec.get("location") or sig.get("location") or "не встановлено").strip()
         category = (dec.get("category") or sig.get("category") or "критика влади").strip()
-        description = (dec.get("description") or sig.get("summary") or sig.get("event") or "").strip()
+        description = _build_detailed_description(sig, dec)
 
         if matched_record is not None and status in ("повтор", "суттєве оновлення"):
             old_sources = matched_record.get("sources", [])
@@ -1149,6 +1205,8 @@ def reconcile_with_sent_signals(
             matched_record["last_seen"] = now_iso
             matched_record["status"] = status
             if status == "суттєве оновлення" and description:
+                matched_record["description"] = description
+            elif not matched_record.get("description") and description:
                 matched_record["description"] = description
             if location and not matched_record.get("location"):
                 matched_record["location"] = location
@@ -1240,25 +1298,25 @@ def format_report_locally(signals: list[dict]) -> str:
         quotes = s.get("quotes", [])
         if not isinstance(quotes, list):
             quotes = [str(quotes)] if quotes else []
-        quotes = [str(q).strip() for q in quotes if str(q).strip()][:3]
+        quotes = [str(q).strip() for q in quotes if str(q).strip()][:7]
 
         location = s.get("location", "не встановлено")
         event = s.get("event", "Подія")
-        date = s.get("date", "дата невідома")
-        severity = s.get("severity", "СЕРЕДНІЙ")
-        icon = severity_icon.get(severity, "🟡")
+        severity = s.get("severity", "ВИСОКИЙ")
+        icon = severity_icon.get(severity, "🔴")
         summary = (s.get("summary") or "").strip()
-        risk = (s.get("risk") or "не оцінено").strip()
+        evidence = (s.get("evidence") or "").strip()
 
         lines = [
-            f"{icon} | {severity} | {location} — {event} ({date})",
-            f"Джерела: {', '.join(map(str, sources)) or 'немає'}",
-            f"Суть: {summary}",
+            f"{icon} | {', '.join(dict.fromkeys(map(str, sources))) or 'немає'} | {location}",
+            f"{event}: {summary}" if summary else event,
         ]
+        if evidence:
+            lines.append(f"Деталі: {evidence}")
         if quotes:
-            formatted_quotes = " | ".join(f"«{q}»" for q in quotes)
-            lines.append(f"Коментарі: {formatted_quotes}")
-        lines.append(f"Ризик: {risk}")
+            lines.append("Коментарі:")
+            for q in quotes:
+                lines.append(f"«{q}»")
 
         reports.append("\n".join(lines))
 
@@ -1318,7 +1376,7 @@ def broadcast_telegram_alert(text: str, chat_ids: list[int]) -> None:
 async def main():
     print("=" * 60)
     print(f"OSINT Monitor | {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}")
-    print(f"Каналів: {len(CHANNELS)} | HOURS_BACK: {HOURS_BACK}")
+    print(f"Каналів: {len(CHANNELS)} | HOURS_BACK: {HOURS_BACK} | TTL: {SEEN_TTL_HOURS}г")
     print(f"Seen file: {SEEN_FILE}")
     print(f"Subscribers file: {SUBSCRIBERS_FILE}")
     print(f"Sent signals file: {SENT_SIGNALS_FILE}")
@@ -1328,18 +1386,28 @@ async def main():
     subscriber_ids = sync_subscribers(TARGET_CHAT_ID)
     print(f"Активних отримувачів: {len(subscriber_ids)}")
 
-    seen_list = load_seen_posts()
-    seen_set = set(seen_list)
-    print(f"Завантажено вже перевірених постів: {len(seen_set)}")
+    raw_seen = load_seen_posts()
+    seen_map = prune_seen_posts(raw_seen)
+    if seen_map != raw_seen:
+        save_seen_posts(seen_map)
+    seen_set = set(seen_map.keys())
+    print(f"Завантажено вже перевірених постів (48г): {len(seen_set)}")
 
     sent_history = load_sent_signals()
     pruned_history = prune_old_sent_signals(sent_history)
+    if pruned_history != sent_history:
+        save_sent_signals(pruned_history)
     print(f"Завантажено сигналів у базі (48г): {len(pruned_history)}")
 
     print(f"\n1. Збір постів за останні {HOURS_BACK} год...")
     posts, newly_seen_ids = await collect_data(seen_set)
 
     if not posts:
+        if newly_seen_ids:
+            now_iso = datetime.now(timezone.utc).isoformat()
+            for pid in newly_seen_ids:
+                seen_map[pid] = now_iso
+            save_seen_posts(seen_map)
         print("Нових постів для аналізу немає.")
         return
 
@@ -1372,8 +1440,10 @@ async def main():
         return
 
     if newly_seen_ids:
-        updated_seen = list(dict.fromkeys(seen_list + newly_seen_ids))
-        save_seen_posts(updated_seen)
+        now_iso = datetime.now(timezone.utc).isoformat()
+        for pid in newly_seen_ids:
+            seen_map[pid] = now_iso
+        save_seen_posts(seen_map)
 
     print(f"\n3. Первинно знайдено сигналів: {len(all_signals)}")
 
