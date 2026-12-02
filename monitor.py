@@ -39,6 +39,7 @@ API_ID = int(require_env("TG_API_ID"))
 API_HASH = require_env("TG_API_HASH")
 SESSION_STRING = require_env("TG_SESSION_STRING")
 GROQ_API_KEY = require_env("GROQ_API_KEY")
+GROQ_API_KEY_BACKUP = (os.environ.get("GROQ_API_KEY_BACKUP") or "").strip()
 BOT_TOKEN = require_env("BOT_TOKEN")
 TARGET_CHAT_ID = require_env("TARGET_CHAT_ID")
 
@@ -957,7 +958,7 @@ def build_batches(posts: list[dict], max_chars: int) -> list[str]:
 
 
 # ============================================================
-# КОНТРОЛЬ TPM
+# КОНТРОЛЬ TPM ТА РОТАЦІЯ КЛЮЧІВ GROQ
 # ============================================================
 
 class TokenPacer:
@@ -989,6 +990,34 @@ class TokenPacer:
         self.entries.append((time.time(), estimated_tokens))
 
 
+class GroqKeyPool:
+    def __init__(self, primary_key: str, backup_key: str, tpm_limit: int):
+        self.slots: list[dict] = []
+        keys = [("PRIMARY", primary_key)]
+        if backup_key and backup_key != primary_key:
+            keys.append(("BACKUP", backup_key))
+
+        for name, api_key in keys:
+            self.slots.append({
+                "name": name,
+                "client": Groq(api_key=api_key),
+                "pacer": TokenPacer(tpm_limit),
+            })
+
+        self.active_idx = 0
+
+    @property
+    def current(self) -> dict:
+        return self.slots[self.active_idx]
+
+    def switch_next(self) -> bool:
+        if self.active_idx + 1 < len(self.slots):
+            self.active_idx += 1
+            print(f"🔄 Перемикаю Groq на ключ {self.current['name']}")
+            return True
+        return False
+
+
 # ============================================================
 # GROQ
 # ============================================================
@@ -1008,19 +1037,21 @@ def extract_json(text: str) -> dict:
 
 
 def groq_json_call(
-    client: Groq,
-    pacer: TokenPacer,
+    pool: GroqKeyPool,
     system_prompt: str,
     user_text: str,
     max_output_tokens: int
 ) -> dict:
-    estimated = (
-        pacer.estimate_tokens(system_prompt)
-        + pacer.estimate_tokens(user_text)
-        + max_output_tokens
-    )
-
     for attempt in range(MAX_RETRIES):
+        slot = pool.current
+        client: Groq = slot["client"]
+        pacer: TokenPacer = slot["pacer"]
+
+        estimated = (
+            pacer.estimate_tokens(system_prompt)
+            + pacer.estimate_tokens(user_text)
+            + max_output_tokens
+        )
         pacer.wait_for_budget(estimated)
 
         try:
@@ -1036,35 +1067,41 @@ def groq_json_call(
 
             usage = getattr(response, "usage", None)
             if usage:
-                print(f"📊 tokens: in={usage.prompt_tokens} out={usage.completion_tokens}")
+                print(
+                    f"📊 [{slot['name']}] tokens: "
+                    f"in={usage.prompt_tokens} out={usage.completion_tokens}"
+                )
 
             content = response.choices[0].message.content or ""
             return extract_json(content)
 
         except RateLimitError:
+            print(f"⏳ [{slot['name']}] 429 RateLimit, спроба {attempt + 1}/{MAX_RETRIES}")
+            if pool.switch_next():
+                continue
             wait_seconds = min(120, 25 * (attempt + 1))
-            print(f"⏳ 429 RateLimit, спроба {attempt + 1}/{MAX_RETRIES}, чекаю {wait_seconds}с")
+            print(f"⏳ Усі ключі вичерпано/обмежено, чекаю {wait_seconds}с")
             time.sleep(wait_seconds)
 
         except (json.JSONDecodeError, ValueError) as e:
-            print(f"⚠️ Некоректний JSON, спроба {attempt + 1}/{MAX_RETRIES}: {e}")
+            print(f"⚠️ [{slot['name']}] Некоректний JSON, спроба {attempt + 1}/{MAX_RETRIES}: {e}")
             time.sleep(6)
 
         except Exception as e:
-            print(f"❌ Помилка Groq, спроба {attempt + 1}/{MAX_RETRIES}: {e}")
+            print(f"❌ [{slot['name']}] Помилка Groq, спроба {attempt + 1}/{MAX_RETRIES}: {e}")
             time.sleep(min(60, 12 * (attempt + 1)))
 
     raise RuntimeError("Не вдалося отримати коректну відповідь від Groq після всіх спроб.")
 
 
-def analyze_batch(client: Groq, pacer: TokenPacer, batch_text: str, batch_number: int) -> list[dict]:
+def analyze_batch(pool: GroqKeyPool, batch_text: str, batch_number: int) -> list[dict]:
     user_text = (
         f"БАТЧ №{batch_number}. Проаналізуй усі передані публікації "
         f"та коментарі. Поверни JSON за системною схемою.\n\n{batch_text}"
     )
 
     result = groq_json_call(
-        client, pacer, EXTRACTION_PROMPT, user_text, MAX_OUTPUT_TOKENS_PER_BATCH
+        pool, EXTRACTION_PROMPT, user_text, MAX_OUTPUT_TOKENS_PER_BATCH
     )
 
     signals = result.get("signals", [])
@@ -1074,7 +1111,7 @@ def analyze_batch(client: Groq, pacer: TokenPacer, batch_text: str, batch_number
     return [s for s in signals if isinstance(s, dict)]
 
 
-def merge_with_model(client: Groq, pacer: TokenPacer, signals: list[dict]) -> list[dict]:
+def merge_with_model(pool: GroqKeyPool, signals: list[dict]) -> list[dict]:
     if len(signals) < 2:
         return signals
 
@@ -1085,7 +1122,7 @@ def merge_with_model(client: Groq, pacer: TokenPacer, signals: list[dict]) -> li
         return signals
 
     try:
-        result = groq_json_call(client, pacer, MERGE_PROMPT, payload, 1600)
+        result = groq_json_call(pool, MERGE_PROMPT, payload, 1600)
         merged = result.get("signals", [])
         if isinstance(merged, list):
             return [s for s in merged if isinstance(s, dict)]
@@ -1110,8 +1147,7 @@ def _build_detailed_description(sig: dict, dec: dict) -> str:
 
 
 def reconcile_with_sent_signals(
-    client: Groq,
-    pacer: TokenPacer,
+    pool: GroqKeyPool,
     new_signals: list[dict],
     sent_history: list[dict],
 ) -> tuple[list[dict], list[dict]]:
@@ -1159,7 +1195,7 @@ def reconcile_with_sent_signals(
                 },
                 ensure_ascii=False,
             )
-            res = groq_json_call(client, pacer, SENT_COMPARE_PROMPT, payload, 1600)
+            res = groq_json_call(pool, SENT_COMPARE_PROMPT, payload, 1600)
             for d in res.get("decisions", []):
                 if isinstance(d, dict) and isinstance(d.get("new_index"), int):
                     decisions_by_idx[d["new_index"]] = d
@@ -1240,7 +1276,7 @@ def reconcile_with_sent_signals(
     return signals_to_report, prune_old_sent_signals(history)
 
 
-def generate_final_report(client: Groq, pacer: TokenPacer, signals: list[dict]) -> str:
+def generate_final_report(pool: GroqKeyPool, signals: list[dict]) -> str:
     if not signals:
         return "NO_SIGNALS"
 
@@ -1255,6 +1291,10 @@ def generate_final_report(client: Groq, pacer: TokenPacer, signals: list[dict]) 
         return format_report_locally(signals)
 
     try:
+        slot = pool.current
+        client: Groq = slot["client"]
+        pacer: TokenPacer = slot["pacer"]
+
         estimated = (
             pacer.estimate_tokens(FINAL_PROMPT)
             + pacer.estimate_tokens(payload)
@@ -1274,10 +1314,19 @@ def generate_final_report(client: Groq, pacer: TokenPacer, signals: list[dict]) 
 
         usage = getattr(response, "usage", None)
         if usage:
-            print(f"📊 фінальний звіт: in={usage.prompt_tokens} out={usage.completion_tokens}")
+            print(
+                f"📊 [{slot['name']}] фінальний звіт: "
+                f"in={usage.prompt_tokens} out={usage.completion_tokens}"
+            )
 
         report = (response.choices[0].message.content or "").strip()
         return report if report else format_report_locally(signals)
+
+    except RateLimitError:
+        print(f"⏳ [{pool.current['name']}] 429 RateLimit на фінальному звіті")
+        if pool.switch_next():
+            return generate_final_report(pool, signals)
+        return format_report_locally(signals)
 
     except Exception as e:
         print(f"⚠️ Не вдалося сформувати фінальний звіт моделлю: {e}")
@@ -1414,8 +1463,8 @@ async def main():
     batches = build_batches(posts, MAX_CHARS_PER_BATCH)
     print(f"\n2. Сформовано батчів: {len(batches)}")
 
-    groq_client = Groq(api_key=GROQ_API_KEY)
-    pacer = TokenPacer(TPM_LIMIT)
+    groq_pool = GroqKeyPool(GROQ_API_KEY, GROQ_API_KEY_BACKUP, TPM_LIMIT)
+    print(f"Ключів Groq у пулі: {len(groq_pool.slots)} ({', '.join(s['name'] for s in groq_pool.slots)})")
 
     all_signals = []
     successful_batches = 0
@@ -1424,7 +1473,7 @@ async def main():
         print(f"\nАналіз батчу {idx}/{len(batches)} ({len(batch)} символів)...")
 
         try:
-            batch_signals = analyze_batch(groq_client, pacer, batch, idx)
+            batch_signals = analyze_batch(groq_pool, batch, idx)
             all_signals.extend(batch_signals)
             successful_batches += 1
             print(f"  ↳ Сигналів у батчі: {len(batch_signals)}")
@@ -1450,15 +1499,15 @@ async def main():
     locally_merged = merge_signal_records(all_signals)
     print(f"Після локальної дедуплікації: {len(locally_merged)}")
 
-    globally_merged = merge_with_model(groq_client, pacer, locally_merged)
+    globally_merged = merge_with_model(groq_pool, locally_merged)
     print(f"Після глобального об'єднання: {len(globally_merged)}")
 
     signals_to_report, updated_sent_history = reconcile_with_sent_signals(
-        groq_client, pacer, globally_merged, pruned_history
+        groq_pool, globally_merged, pruned_history
     )
     print(f"До звіту (нові / суттєві оновлення): {len(signals_to_report)}")
 
-    final_report = generate_final_report(groq_client, pacer, signals_to_report)
+    final_report = generate_final_report(groq_pool, signals_to_report)
 
     if final_report and final_report != "NO_SIGNALS":
         print("\n4. Відправка звіту підписникам у Telegram...")
