@@ -1158,37 +1158,34 @@ def analyze_batch(pool: GroqKeyPool, batch_text: str, batch_number: int) -> list
     return cleaned
 
 
-def merge_with_model(pool: GroqKeyPool, signals: list[dict]) -> list[dict]:
-    if len(signals) < 2:
-        return signals
+def _merge_single_chunk(pool: GroqKeyPool, chunk: list[dict]) -> list[dict]:
+    if len(chunk) < 2:
+        return chunk
 
-    # Передаємо компактну версію всіх сигналів, щоб вони гарантовано влізли в 1 запит
     compact_for_merge = [
         {
             "idx": i,
-            "event": s.get("event", ""),
-            "category": s.get("category", ""),
-            "location": s.get("location", ""),
-            "target": s.get("target", ""),
-            "summary": str(s.get("summary") or "")[:360],
-            "evidence": str(s.get("evidence") or "")[:240],
-            "sources": s.get("sources", []),
-            "quotes": s.get("quotes", [])[:3],
-            "post_ids": s.get("post_ids", []),
+            "event": str(s.get("event") or "")[:140],
+            "category": str(s.get("category") or "")[:60],
+            "location": str(s.get("location") or "")[:60],
+            "target": str(s.get("target") or "")[:120],
+            "summary": str(s.get("summary") or "")[:220],
+            "evidence": str(s.get("evidence") or "")[:160],
+            "sources": (s.get("sources") or [])[:8],
+            "quotes": (s.get("quotes") or [])[:3],
+            "post_ids": (s.get("post_ids") or [])[:8],
         }
-        for i, s in enumerate(signals)
+        for i, s in enumerate(chunk)
     ]
 
     payload = json.dumps({"signals": compact_for_merge}, ensure_ascii=False)
 
-    # Якщо сигналів занадто багато навіть у компактному вигляді — розбиваємо на чанки по 12
-    if len(payload) > 4500:
-        chunk_size = 12
-        intermediate: list[dict] = []
-        for start in range(0, len(signals), chunk_size):
-            chunk = signals[start:start + chunk_size]
-            intermediate.extend(merge_with_model(pool, chunk))
-        return merge_signal_records(intermediate)
+    # Якщо навіть компактний чанк завеликий — ділимо навпіл ітеративно (без рекурсії на той самий набір)
+    if len(payload) > 4200 and len(chunk) > 1:
+        mid = len(chunk) // 2
+        left = _merge_single_chunk(pool, chunk[:mid])
+        right = _merge_single_chunk(pool, chunk[mid:])
+        return merge_signal_records(left + right)
 
     try:
         result = groq_json_call(pool, MERGE_PROMPT, payload, 1500)
@@ -1202,12 +1199,61 @@ def merge_with_model(pool: GroqKeyPool, signals: list[dict]) -> list[dict]:
                 norm_s = normalize_signal_fields(s)
                 if not is_signal_noise(norm_s):
                     normalized.append(norm_s)
-            # Додатковий локальний прохід на випадок залишкових дублів
             return merge_signal_records(normalized)
     except Exception as e:
-        print(f"⚠️ Глобальне об'єднання через LLM не вдалося ({e}) — використовую локальне")
+        print(f"⚠️ Об'єднання чанку через LLM не вдалося ({e}) — залишаю локальний результат")
 
-    return signals
+    return chunk
+
+
+def merge_with_model(pool: GroqKeyPool, signals: list[dict]) -> list[dict]:
+    if len(signals) < 2:
+        return signals
+
+    chunk_size = 6
+    intermediate: list[dict] = []
+
+    for start in range(0, len(signals), chunk_size):
+        chunk = signals[start:start + chunk_size]
+        intermediate.extend(_merge_single_chunk(pool, chunk))
+
+    # Фінальний прохід об'єднання всіх проміжних результатів (якщо влізе в ліміт)
+    combined = merge_signal_records(intermediate)
+    if len(combined) >= 2:
+        compact_final = [
+            {
+                "idx": i,
+                "event": str(s.get("event") or "")[:140],
+                "category": str(s.get("category") or "")[:60],
+                "location": str(s.get("location") or "")[:60],
+                "target": str(s.get("target") or "")[:120],
+                "summary": str(s.get("summary") or "")[:200],
+                "evidence": str(s.get("evidence") or "")[:140],
+                "sources": (s.get("sources") or [])[:10],
+                "quotes": (s.get("quotes") or [])[:3],
+                "post_ids": (s.get("post_ids") or [])[:10],
+            }
+            for i, s in enumerate(combined)
+        ]
+        final_payload = json.dumps({"signals": compact_final}, ensure_ascii=False)
+        if len(final_payload) <= 4200:
+            try:
+                result = groq_json_call(pool, MERGE_PROMPT, final_payload, 1500)
+                merged = result.get("signals", [])
+                if isinstance(merged, list) and merged:
+                    normalized = []
+                    for s in merged:
+                        if not isinstance(s, dict):
+                            continue
+                        s.setdefault("severity", "ВИСОКИЙ")
+                        norm_s = normalize_signal_fields(s)
+                        if not is_signal_noise(norm_s):
+                            normalized.append(norm_s)
+                    return merge_signal_records(normalized)
+            except Exception as e:
+                print(f"⚠️ Фінальне склеювання через LLM не вдалося ({e}) — використовую локальне")
+
+    return combined
 
 
 def _build_detailed_description(sig: dict, dec: dict) -> str:
