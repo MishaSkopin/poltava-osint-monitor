@@ -129,7 +129,7 @@ MAX_COMMENT_CHARS = 160
 MAX_RETRIES = 3
 
 POST_SIMILARITY_THRESHOLD = 0.72
-SIGNAL_SIMILARITY_THRESHOLD = 0.70
+SIGNAL_SIMILARITY_THRESHOLD = 0.52
 
 WELCOME_TEXT = (
     "👋 Вітаю! Це бот моніторингу кризових та резонансних подій Полтавщини.\n\n"
@@ -139,6 +139,56 @@ WELCOME_TEXT = (
     "❌ Повітряні тривоги, рух БпЛА та планові відключення світла сюди не потрапляють — лише критично важливе + живі цитати з коментарів.\n\n"
     "🗺 У нижньому меню доступна інтерактивна Медіакарта Полтавщини — натисни кнопку, щоб відкрити мапу."
 )
+
+
+# ============================================================
+# ДЕТЕКТОР ШУМУ (ГРАФІКИ / ТРИВОГИ / ВІДКЛЮЧЕННЯ СВІТЛА)
+# ============================================================
+
+OUTAGE_SCHEDULE_PATTERNS = [
+    r"\bгпв\b",
+    r"\bгав\b",
+    r"\bсгав\b",
+    r"графік\w*\s+(?:погодинн\w*\s+)?(?:відключен|знеструмлен|обмежен|світл|електроенерг)",
+    r"оновил\w*\s+графік",
+    r"змін\w*\s+у\s+графік",
+    r"черг[аиуі]\s*\d+(?:\.\d+)?",
+    r"підчерг[аиуі]\s*\d+(?:\.\d+)?",
+    r"відключен\w*\s+світл\w*\s+у\s+черг",
+    r"нерівномірн\w*\s+графік\s+черг",
+    r"полтаваобленерго.{0,80}(?:графік|черг|відключен|світл)",
+    r"(?:графік|черг|відключен|світл).{0,80}полтаваобленерго",
+]
+
+
+def is_outage_schedule_noise(text: str) -> bool:
+    """Відсіює рутину про графіки відключень світла, черги ГПВ/ГАВ та скарги на них."""
+    norm = re.sub(r"\s+", " ", (text or "").lower()).strip()
+    if not norm:
+        return False
+
+    # Якщо є реальна аварія на підстанції / пожежа / корупція / обшуки — не блокуємо
+    critical_exceptions = (
+        "обшук", "підозр", "затриман", "корупц", "тендер", "розкрадан",
+        "пожеж", "вибух", "приліт", "прильот", "загибл", "постраждал",
+        "протест", "мітинг", "перекрил",
+    )
+    if any(word in norm for word in critical_exceptions):
+        return False
+
+    for pattern in OUTAGE_SCHEDULE_PATTERNS:
+        if re.search(pattern, norm, flags=re.IGNORECASE):
+            return True
+
+    return False
+
+
+def is_signal_noise(signal: dict) -> bool:
+    combined = " ".join(
+        str(signal.get(k) or "")
+        for k in ("event", "target", "summary", "evidence", "public_mood")
+    )
+    return is_outage_schedule_noise(combined)
 
 
 # ============================================================
@@ -193,7 +243,7 @@ EXTRACTION_PROMPT = """
 evidence конкретні деталі справи (фігурантів/органи, суми, тендери,
 землю/бюджет, суть звинувачень або рішень).
 
-3. СУСПІЛЬНЕ НЕВдоволення:
+3. СУСПІЛЬНЕ НЕВДОВОЛЕННЯ:
 - масові скарги на рішення влади;
 - обурення тарифами, податками, бюджетними витратами;
 - невдоволення роботою комунальних служб, якщо претензії
@@ -208,7 +258,7 @@ evidence конкретні деталі справи (фігурантів/ор
 які найбільш жорстко та предметно критикують владу, чиновників або рішення.
 
 Відбирай цитати, які:
-- прямо звинувачують або пригнічують владу, посадовців чи комунальників;
+- прямо звинувачують або критикують владу, посадовців чи комунальників;
 - називають відповідальний орган або чиновника;
 - містять конкретні факти, цифри або вимоги відповідальності;
 - показують гостре суспільне обурення.
@@ -216,19 +266,16 @@ evidence конкретні деталі справи (фігурантів/ор
 Цитуй ДОСЛІВНО. Не переписуй коментарі своїми словами.
 Не вигадуй цитати та не приписуй їх іншим користувачам.
 
-ЩО КАТЕГОРИЧНО НЕ ПОТРІБНО ВКЛЮЧАТИ:
+ЩО КАТЕГОРИЧНО НЕ ПОТРІБНО ВКЛЮЧАТИ (НАВІТЬ ЯКЩО В КОМЕНТАРЯХ МАТИ ТА СКАРГИ):
 
-- Ракетні та дронові атаки, прильоти, вибухи, обстріли.
-- Повітряні тривоги, рух БпЛА та ракет.
-- Руйнування, загибель і поранення внаслідок атак.
-- Військові зведення та повідомлення про бойові дії.
-- Звичайні аварії, ДТП та побутовий кримінал.
-- Будя-які графіки відключень світла, та їх оновлення НЕ ВКЛЮЧАЙ ДО КРИТИЧНИХ НОВИН.
-- Локальні аварійні відключення води, газу та електроенергії,
-  якщо немає конкретної критики відповідальних органів влади.
+- БУДЬ-ЯКІ ГРАФІКИ ВІДКЛЮЧЕНЬ СВІТЛА (ГПВ, ГАВ, черги 1.1, 1.2, 2.1 тощо), оновлення графіків, нерівномірність черг та скарги мешканців на «Полтаваобленерго» чи відсутність світла за графіком.
+- Локальні аварійні відключення води, газу та електроенергії, якщо немає кримінальної справи чи масового протесту.
+- Ракетні та дронові атаки, прильоти, вибухи, обстріли, повітряні тривоги, рух БпЛА та ракет.
+- Руйнування, загибель і поранення внаслідок атак, військові зведення.
+- Звичайні аварії, ДТП, непрацюючі світлофори та побутовий кримінал.
+- Індивідуальні судові спори громадян із ТЦК/ВЛК щодо виключення з обліку.
 - Звичайні оголошення про ремонти та комунальні роботи.
-- Рекламу, спам, збори коштів.
-- Нейтральні та позитивні новини.
+- Рекламу, спам, збори коштів, нейтральні та позитивні новини.
 - Загальноукраїнські новини без прив'язки до Полтавської області.
 - Просто негативні емоції без конкретної претензії до влади.
 - Коментарі, які не мають відношення до теми публікації.
@@ -283,18 +330,18 @@ MERGE_PROMPT = """
 Ти — старший OSINT-аналітик, відповідальний за глобальну
 дедуплікацію сигналів моніторингу Полтавської області.
 
-Отримуєш ОДИН СПІЛЬНИЙ СПИСОК сигналів із різних батчів.
-Об'єднай повтори про одну й ту саму подію у список УНІКАЛЬНИХ сигналів.
+Отримуєш ОДИН СПІЛЬНИЙ СПИСОК сигналів із різних батчів поточного запуску.
+Твоє головне завдання — ОБ'ЄДНАТИ всі повтори про одну й ту саму подію, тендер, закупівлю чи інфопривід у список УНІКАЛЬНИХ сигналів.
 
-ПРАВИЛА:
-- Об'єднуй, якщо йдеться про одну корупційну справу, рішення або скандал.
-- Не об'єднуй різні епізоди або різні приводи критики.
-- У sources залишай унікальні @username каналів.
+ПРАВИЛА ОБ'ЄДНАННЯ:
+- ОБОВ'ЯЗКОВО об'єднуй записи, якщо вони стосуються ОДНОГО інфоприводу, закупівлі, проєкту чи скандалу, навіть якщо в різних каналах вказані трохи різні цифри (наприклад, «майже 50 млн грн» і «47,8 млн грн»), різні ракурси чи додано прізвище фігуранта.
+- Не об'єднуй принципово різні події (наприклад, парковку біля облради та закупівлю авто для інспекції — це дві різні події).
+- У sources об'єднай усі унікальні @username каналів з усіх злитих записів.
 - У location залишай тільки конкретний населений пункт (без області).
-- У quotes залишай до 3 найгостріших дослівних цитат із критикою влади, без дублікатів і без перефразування.
-- У summary та evidence збережи головну суть і ключові деталі (суми, фігурантів, органи).
+- У quotes вибери до 3 найгостріших дослівних цитат із критикою влади з усіх злитих записів, без дублікатів і без перефразування.
+- У summary та evidence об'єднай усі ключові деталі (точні суми, фігурантів, органи, суть претензій).
 - Використовуй тільки severity = "ВИСОКИЙ".
-- Будя-які графіки відключень світла, та їх оновлення НЕ ВКЛЮЧАЙ ДО КРИТИЧНИХ НОВИН.
+- КАТЕГОРИЧНО ВИДАЛЯЙ будь-які сигнали про графіки відключень світла (ГПВ/ГАВ, черги, скарги на Полтаваобленерго), звичайні ДТП без загиблих та індивідуальні суди по ТЦК.
 
 ПОВЕРНИ ТІЛЬКИ JSON:
 {"signals": [...]}
@@ -309,8 +356,8 @@ SENT_COMPARE_PROMPT = """
 
 Будь уважним, щоб не заблокувати різні епізоди або нові факти як "повтор":
 - "новий": інша подія, інший епізод, інше рішення, тендер, справа або скарга, якої раніше не було в базі за 48 годин.
-- "повтор": фактично та сама подія і ті самі обставини, без нових важливих фактів, рішень, фігурантів, сум чи зрушень.
-- "суттєве оновлення": та сама подія/справа, але з'явилися нові суттєві факти або деталі (рішення суду, підозра, обшук, затримання, суми/тендери, зміна статусу, серйозні наслідки чи нові докази).
+- "повтор": фактично та сама подія і ті самі обставини (навіть якщо інші канали перепостили її або назвали округлену суму замість точної), без нових важливих фактів, рішень, фігурантів чи зрушень.
+- "суттєве оновлення": та сама подія/справа, але з'явилися нові суттєві факти або деталі (рішення суду, підозра, обшук, затримання, скасування тендеру, зміна статусу, серйозні наслідки чи нові докази).
 
 У полі description для бази зберігай детальний змістовний опис (суть,
 ключові учасники/органи, важливі факти та актуальні деталі), щоб не
@@ -585,6 +632,21 @@ def sync_subscribers(default_chat_id: str | None = None) -> list[int]:
 # НОРМАЛІЗАЦІЯ ТА ДЕДУПЛІКАЦІЯ
 # ============================================================
 
+UK_STOPWORDS = {
+    "що", "який", "яка", "яке", "які", "якого", "якої", "яких",
+    "для", "при", "про", "під", "над", "між", "через", "після",
+    "перед", "біля", "коло", "вже", "ще", "також", "лише", "тільки",
+    "дуже", "майже", "близько", "понад", "всього", "цього", "цієї",
+    "цьому", "цих", "той", "того", "тієї", "вони", "його", "її",
+    "їх", "свій", "свого", "своєї", "буде", "було", "були", "бути",
+    "є", "не", "ні", "та", "і", "й", "або", "чи", "але", "бо", "як",
+    "до", "від", "на", "у", "в", "з", "із", "зі", "по", "за", "о", "об",
+    "млн", "грн", "тис", "року", "році", "області", "міста", "повідомляє",
+    "пишуть", "зазначають", "громадяни", "мешканці", "люди", "влади",
+    "влад", "викликає", "обурення", "критику", "скарги", "скаржаться",
+}
+
+
 def extract_channel_handle(raw_source: str) -> str:
     s = str(raw_source or "").strip()
     m = re.search(r"(@[A-Za-z0-9_]+)", s)
@@ -612,6 +674,27 @@ def normalize_for_dedup(text: str) -> str:
     return re.sub(r"\s+", " ", s).strip()
 
 
+def extract_topic_stems(text: str) -> set[str]:
+    """Витягує змістовні основи слів (стемінг) для надійного порівняння різних переказів однієї події."""
+    norm = normalize_for_dedup(text)
+    stems: set[str] = set()
+    for word in norm.split():
+        if word in UK_STOPWORDS or len(word) <= 2:
+            continue
+        if word.isdigit():
+            # Нормалізуємо близькі суми типу 47,8 / 48 / 50 млн
+            num = int(word)
+            if 45 <= num <= 52:
+                stems.add("num_50m")
+            else:
+                stems.add(word)
+            continue
+        # Обрізаємо типові українські закінчення (перші 5-6 символів основи)
+        stem = word[:6] if len(word) >= 7 else (word[:5] if len(word) >= 5 else word)
+        stems.add(stem)
+    return stems
+
+
 def text_similarity(a: str, b: str) -> float:
     a_norm = normalize_for_dedup(a)
     b_norm = normalize_for_dedup(b)
@@ -620,33 +703,43 @@ def text_similarity(a: str, b: str) -> float:
         return 0.0
 
     seq = SequenceMatcher(None, a_norm[:1000], b_norm[:1000]).ratio()
-    words_a = set(a_norm.split())
-    words_b = set(b_norm.split())
-    jaccard = len(words_a & words_b) / max(1, len(words_a | words_b))
 
-    return max(seq, jaccard)
+    stems_a = extract_topic_stems(a_norm)
+    stems_b = extract_topic_stems(b_norm)
+    if not stems_a or not stems_b:
+        return seq
+
+    intersection = len(stems_a & stems_b)
+    jaccard = intersection / max(1, len(stems_a | stems_b))
+    overlap_coef = intersection / max(1, min(len(stems_a), len(stems_b)))
+
+    # Поєднання Jaccard та Overlap дозволяє склеїти короткий пост із довгим переказом
+    stem_score = 0.55 * jaccard + 0.45 * overlap_coef
+    return max(seq, stem_score)
 
 
 def signal_similarity(a: dict, b: dict) -> float:
-    event_a = a.get("event", "")
-    event_b = b.get("event", "")
-    summary_a = a.get("summary", "")
-    summary_b = b.get("summary", "")
-
-    location_a = normalize_for_dedup(a.get("location", ""))
-    location_b = normalize_for_dedup(b.get("location", ""))
+    location_a = normalize_for_dedup(clean_location_label(a.get("location", "")))
+    location_b = normalize_for_dedup(clean_location_label(b.get("location", "")))
 
     if location_a and location_b:
         location_score = SequenceMatcher(None, location_a, location_b).ratio()
         if location_score < 0.55:
             return 0.0
     else:
-        location_score = 0.35
+        location_score = 0.45
 
-    event_score = text_similarity(event_a, event_b)
-    summary_score = text_similarity(summary_a, summary_b)
+    blob_a = " ".join(
+        str(a.get(k) or "") for k in ("event", "target", "summary", "evidence")
+    )
+    blob_b = " ".join(
+        str(b.get(k) or "") for k in ("event", "target", "summary", "evidence")
+    )
 
-    return 0.55 * event_score + 0.35 * summary_score + 0.10 * location_score
+    event_score = text_similarity(a.get("event", ""), b.get("event", ""))
+    blob_score = text_similarity(blob_a, blob_b)
+
+    return max(blob_score, 0.45 * event_score + 0.45 * blob_score + 0.10 * location_score)
 
 
 def normalize_signal_fields(signal: dict) -> dict:
@@ -672,10 +765,12 @@ def merge_signal_records(signals: list[dict]) -> list[dict]:
     for raw_signal in signals:
         signal = normalize_signal_fields(dict(raw_signal))
         match = None
+        best_score = 0.0
         for existing in merged:
-            if signal_similarity(signal, existing) >= SIGNAL_SIMILARITY_THRESHOLD:
+            score = signal_similarity(signal, existing)
+            if score >= SIGNAL_SIMILARITY_THRESHOLD and score > best_score:
+                best_score = score
                 match = existing
-                break
 
         if match is None:
             merged.append(signal)
@@ -697,7 +792,7 @@ def merge_signal_records(signals: list[dict]) -> list[dict]:
         if signal.get("severity") == "ВИСОКИЙ":
             match["severity"] = "ВИСОКИЙ"
 
-        for key in ("summary", "evidence", "public_mood", "cause", "risk"):
+        for key in ("summary", "evidence", "public_mood", "cause", "risk", "target"):
             if len(str(signal.get(key, ""))) > len(str(match.get(key, ""))):
                 match[key] = signal[key]
 
@@ -767,6 +862,7 @@ async def collect_data(seen_set: set[str]) -> tuple[list[dict], list[str]]:
     newly_seen_ids: list[str] = []
     unique_posts: list[dict] = []
     skipped_duplicates = 0
+    skipped_noise = 0
 
     async with TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH) as client:
         for idx, channel in enumerate(CHANNELS):
@@ -790,8 +886,14 @@ async def collect_data(seen_set: set[str]) -> tuple[list[dict], list[str]]:
                         continue
 
                     raw_post_text = message.text.strip()
-                    comments = []
+                    newly_seen_ids.append(post_key)
 
+                    # Відсіюємо рутину про графіки відключень ще до збору коментарів і LLM
+                    if is_outage_schedule_noise(raw_post_text):
+                        skipped_noise += 1
+                        continue
+
+                    comments = []
                     if message.replies and message.replies.replies > 0:
                         comments = await fetch_post_comments(
                             client, entity, channel_ref, message.id
@@ -802,8 +904,6 @@ async def collect_data(seen_set: set[str]) -> tuple[list[dict], list[str]]:
                         if text_similarity(raw_post_text, item["raw_text"]) >= POST_SIMILARITY_THRESHOLD:
                             matched_post = item
                             break
-
-                    newly_seen_ids.append(post_key)
 
                     if matched_post is not None:
                         skipped_duplicates += 1
@@ -828,7 +928,11 @@ async def collect_data(seen_set: set[str]) -> tuple[list[dict], list[str]]:
             except Exception as e:
                 print(f"❌ Помилка каналу {channel}: {e}")
 
-    print(f"Унікальних постів: {len(unique_posts)} | Об'єднано дублів: {skipped_duplicates}")
+    print(
+        f"Унікальних постів: {len(unique_posts)} | "
+        f"Об'єднано дублів: {skipped_duplicates} | "
+        f"Відсіяно графіків/шуму: {skipped_noise}"
+    )
     return unique_posts, newly_seen_ids
 
 
@@ -1041,26 +1145,67 @@ def analyze_batch(pool: GroqKeyPool, batch_text: str, batch_number: int) -> list
     if not isinstance(signals, list):
         raise ValueError(f"Батч {batch_number}: signals не список")
 
-    return [normalize_signal_fields(s) for s in signals if isinstance(s, dict)]
+    cleaned = []
+    for s in signals:
+        if not isinstance(s, dict):
+            continue
+        norm_s = normalize_signal_fields(s)
+        if is_signal_noise(norm_s):
+            print(f"  ↳ Відсіяно шум (графіки/відключення): {norm_s.get('event', '')[:60]}")
+            continue
+        cleaned.append(norm_s)
+
+    return cleaned
 
 
 def merge_with_model(pool: GroqKeyPool, signals: list[dict]) -> list[dict]:
     if len(signals) < 2:
         return signals
 
-    payload = json.dumps({"signals": signals}, ensure_ascii=False)
+    # Передаємо компактну версію всіх сигналів, щоб вони гарантовано влізли в 1 запит
+    compact_for_merge = [
+        {
+            "idx": i,
+            "event": s.get("event", ""),
+            "category": s.get("category", ""),
+            "location": s.get("location", ""),
+            "target": s.get("target", ""),
+            "summary": str(s.get("summary") or "")[:360],
+            "evidence": str(s.get("evidence") or "")[:240],
+            "sources": s.get("sources", []),
+            "quotes": s.get("quotes", [])[:3],
+            "post_ids": s.get("post_ids", []),
+        }
+        for i, s in enumerate(signals)
+    ]
 
-    if len(payload) > 4200:
-        print("⚠️ Список сигналів завеликий — залишаю локальну дедуплікацію")
-        return signals
+    payload = json.dumps({"signals": compact_for_merge}, ensure_ascii=False)
+
+    # Якщо сигналів занадто багато навіть у компактному вигляді — розбиваємо на чанки по 12
+    if len(payload) > 4500:
+        chunk_size = 12
+        intermediate: list[dict] = []
+        for start in range(0, len(signals), chunk_size):
+            chunk = signals[start:start + chunk_size]
+            intermediate.extend(merge_with_model(pool, chunk))
+        return merge_signal_records(intermediate)
 
     try:
-        result = groq_json_call(pool, MERGE_PROMPT, payload, 1200)
+        result = groq_json_call(pool, MERGE_PROMPT, payload, 1500)
         merged = result.get("signals", [])
-        if isinstance(merged, list):
-            return [normalize_signal_fields(s) for s in merged if isinstance(s, dict)]
+        if isinstance(merged, list) and merged:
+            normalized = []
+            for s in merged:
+                if not isinstance(s, dict):
+                    continue
+                s.setdefault("severity", "ВИСОКИЙ")
+                norm_s = normalize_signal_fields(s)
+                if not is_signal_noise(norm_s):
+                    normalized.append(norm_s)
+            # Додатковий локальний прохід на випадок залишкових дублів
+            return merge_signal_records(normalized)
     except Exception as e:
-        print(f"⚠️ Глобальне об'єднання не вдалося: {e}")
+        print(f"⚠️ Глобальне об'єднання через LLM не вдалося ({e}) — використовую локальне")
 
     return signals
 
@@ -1212,7 +1357,11 @@ def generate_final_report(pool: GroqKeyPool, signals: list[dict]) -> str:
     if not signals:
         return "NO_SIGNALS"
 
-    signals = [normalize_signal_fields(dict(s)) for s in signals if s.get("severity") in ("ВИСОКИЙ", "СЕРЕДНІЙ")]
+    signals = [
+        normalize_signal_fields(dict(s))
+        for s in signals
+        if s.get("severity") in ("ВИСОКИЙ", "СЕРЕДНІЙ") and not is_signal_noise(s)
+    ]
     if not signals:
         return "NO_SIGNALS"
 
@@ -1285,6 +1434,8 @@ def format_report_locally(signals: list[dict]) -> str:
     reports = []
     for raw_s in signals:
         s = normalize_signal_fields(dict(raw_s))
+        if is_signal_noise(s):
+            continue
         handles = s.get("sources", [])
         quotes = s.get("quotes", [])[:3]
 
@@ -1433,12 +1584,15 @@ async def main():
 
     print(f"\n3. Первинно знайдено сигналів: {len(all_signals)}")
 
+    # Крок 3.1: Локальне склеювання за основами слів та сутностями
     locally_merged = merge_signal_records(all_signals)
     print(f"Після локальної дедуплікації: {len(locally_merged)}")
 
+    # Крок 3.2: Глобальне семантичне об'єднання всіх батчів через LLM
     globally_merged = merge_with_model(groq_pool, locally_merged)
     print(f"Після глобального об'єднання: {len(globally_merged)}")
 
+    # Крок 3.3: Звіряння з уже надісланими за 48 годин (відсіює міжзапускові дублі)
     signals_to_report, updated_sent_history = reconcile_with_sent_signals(
         groq_pool, globally_merged, pruned_history
     )
